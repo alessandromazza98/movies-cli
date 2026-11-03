@@ -1,0 +1,520 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Movies API",
+    "version": "0.1.0",
+    "description": "Find movies and TV series (mostly Italian audio), download the best release (2160p preferred, never below 1080p) and add it to the home Jellyfin library. Call GET /v1/help first: it explains the workflow, states and limits for this credential."
+  },
+  "servers": [
+    {
+      "url": "https://movies.example.com"
+    }
+  ],
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "paths": {
+    "/v1/help": {
+      "get": {
+        "operationId": "moviesHelp",
+        "summary": "Workflow, states, limits and permissions for this credential. No side effects.",
+        "responses": {
+          "200": {
+            "description": "Help document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; honour Retry-After",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations": {
+      "post": {
+        "operationId": "moviesOperation",
+        "summary": "Run one movies operation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Operation"
+              },
+              "examples": {
+                "requestMovie": {
+                  "summary": "User wants to watch a film",
+                  "value": {
+                    "action": "request",
+                    "query": "Il gladiatore",
+                    "kind": "movie",
+                    "idempotency_key": "example-unique-1"
+                  }
+                },
+                "requestSeries": {
+                  "summary": "User wants seasons 1 and 2 of a series",
+                  "value": {
+                    "action": "request",
+                    "query": "Breaking Bad",
+                    "kind": "tv",
+                    "seasons": [
+                      1,
+                      2
+                    ],
+                    "idempotency_key": "example-unique-2"
+                  }
+                },
+                "status": {
+                  "summary": "Check a job",
+                  "value": {
+                    "action": "status",
+                    "job_id": "00000000-0000-4000-8000-000000000000"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Result; inspect data.status for request/select",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid operation JSON",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid bearer token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown job, release or title",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Deadline exceeded; repeat with the same idempotency key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (state changed, idempotency key reused, too many active jobs)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Content rejected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (Retry-After), busy, or daily_quota_exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "A dependency (TMDB, tracker, qBittorrent, Jellyfin) failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer"
+      }
+    },
+    "schemas": {
+      "search": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Read-only TMDB lookup; returns titles and suggested_title_id when unambiguous.",
+        "required": [
+          "action",
+          "query"
+        ],
+        "properties": {
+          "action": {
+            "const": "search"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv"
+            ]
+          },
+          "year": {
+            "type": "integer",
+            "minimum": 1900,
+            "maximum": 2100
+          }
+        }
+      },
+      "releases": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Read-only: ranked tracker releases with eligible/automatic flags and reasons.",
+        "required": [
+          "action",
+          "title_id"
+        ],
+        "properties": {
+          "action": {
+            "const": "releases"
+          },
+          "title_id": {
+            "type": "string",
+            "pattern": "^tmdb:(movie|tv):[0-9]{1,10}$",
+            "description": "From search, request candidates or previous results, e.g. tmdb:movie:98."
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            },
+            "maxItems": 60,
+            "description": "TV only. Default: all regular seasons."
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "it",
+              "en"
+            ],
+            "description": "Required audio language. Default it."
+          }
+        }
+      },
+      "request": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Main action: identify the title (query or title_id), pick the best release and create download jobs. data.status is queued, existing, clarification_required, no_eligible_release or not_found.",
+        "required": [
+          "action",
+          "idempotency_key"
+        ],
+        "properties": {
+          "action": {
+            "const": "request"
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "What the user asked for, e.g. Il gladiatore."
+          },
+          "title_id": {
+            "type": "string",
+            "pattern": "^tmdb:(movie|tv):[0-9]{1,10}$",
+            "description": "From search, request candidates or previous results, e.g. tmdb:movie:98."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "movie",
+              "tv"
+            ]
+          },
+          "year": {
+            "type": "integer",
+            "minimum": 1900,
+            "maximum": 2100
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            },
+            "maxItems": 60,
+            "description": "TV only. Default: all regular seasons."
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "it",
+              "en"
+            ],
+            "description": "Required audio language. Default it."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Unique per intended submission; reuse only to repeat the same call after a timeout."
+          }
+        }
+      },
+      "select": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Download one eligible release returned by releases or request candidates.",
+        "required": [
+          "action",
+          "release_id",
+          "title_id",
+          "idempotency_key"
+        ],
+        "properties": {
+          "action": {
+            "const": "select"
+          },
+          "release_id": {
+            "type": "string",
+            "pattern": "^icb:[a-z0-9]{1,64}$"
+          },
+          "title_id": {
+            "type": "string",
+            "pattern": "^tmdb:(movie|tv):[0-9]{1,10}$",
+            "description": "From search, request candidates or previous results, e.g. tmdb:movie:98."
+          },
+          "seasons": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            },
+            "maxItems": 60,
+            "description": "TV only. Default: all regular seasons."
+          },
+          "language": {
+            "type": "string",
+            "enum": [
+              "it",
+              "en"
+            ],
+            "description": "Required audio language. Default it."
+          },
+          "idempotency_key": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Unique per intended submission; reuse only to repeat the same call after a timeout."
+          }
+        }
+      },
+      "jobs": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "List jobs.",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "const": "jobs"
+          }
+        }
+      },
+      "status": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Read one job: state, progress, eta_seconds, result.",
+        "required": [
+          "action",
+          "job_id"
+        ],
+        "properties": {
+          "action": {
+            "const": "status"
+          },
+          "job_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "retry": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Resume a failed, stalled or needs_attention job.",
+        "required": [
+          "action",
+          "job_id"
+        ],
+        "properties": {
+          "action": {
+            "const": "retry"
+          },
+          "job_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "cancel": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Stop a job that has not placed files in the library and delete its download.",
+        "required": [
+          "action",
+          "job_id"
+        ],
+        "properties": {
+          "action": {
+            "const": "cancel"
+          },
+          "job_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "Operation": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/search"
+          },
+          {
+            "$ref": "#/components/schemas/releases"
+          },
+          {
+            "$ref": "#/components/schemas/request"
+          },
+          {
+            "$ref": "#/components/schemas/select"
+          },
+          {
+            "$ref": "#/components/schemas/jobs"
+          },
+          {
+            "$ref": "#/components/schemas/status"
+          },
+          {
+            "$ref": "#/components/schemas/retry"
+          },
+          {
+            "$ref": "#/components/schemas/cancel"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "action"
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "code",
+          "message",
+          "retryable"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "Envelope": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "data": {
+            "type": "object",
+            "description": "Present when ok is true. Fields depend on the action; jobs carry id, state, progress, eta_seconds, title, seasons, error and result."
+          },
+          "error": {
+            "$ref": "#/components/schemas/Error"
+          }
+        }
+      }
+    }
+  }
+}

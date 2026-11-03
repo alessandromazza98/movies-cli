@@ -1,0 +1,27 @@
+[Unit]
+Description=Movies CLI private API
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=movies
+Group=movies
+UMask=0077
+ExecStart=/opt/movies-cli/bin/movies --config /etc/movies-cli/config.json serve
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=180
+KillSignal=SIGINT
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/srv/movies-cli
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target
