@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Movies API",
-    "version": "0.1.1",
+    "version": "0.1.2",
     "description": "Find movies and TV series (mostly Italian audio), download the best release (2160p preferred, never below 1080p) and add it to the home Jellyfin library. Call GET /v1/help first: it explains the workflow, states and limits for this credential."
   },
   "servers": [
