@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Movies API",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "description": "Find movies and TV series (mostly Italian audio), download the best release (2160p preferred, never below 1080p) and add it to the home Jellyfin library. Call GET /v1/help first: it explains the workflow, states and limits for this credential."
   },
   "servers": [
@@ -334,7 +334,7 @@
       "select": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Download one eligible release returned by releases or request candidates.",
+        "description": "Download one eligible release returned by releases or request candidates, or any listed release with force=true.",
         "required": [
           "action",
           "release_id",
@@ -377,6 +377,11 @@
             "minLength": 1,
             "maxLength": 128,
             "description": "Unique per intended submission; reuse only to repeat the same call after a timeout."
+          },
+          "force": {
+            "type": "boolean",
+            "default": false,
+            "description": "Only when the user explicitly insists on this exact release (e.g. they verified Italian audio themselves). Skips all listing filters; the worker reports quality/language findings as warnings instead of rejecting."
           }
         }
       },

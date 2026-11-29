@@ -48,12 +48,28 @@ fn source_rank(s: Option<Source>) -> u8 {
 /// Enough seeders that the download will very likely finish.
 const HEALTHY_SEEDERS: u64 = 3;
 
-pub fn evaluate(
+pub fn evaluate(policy: &Policy, title: &Title, language: &str, requested: &[u16], r: &Release) -> Candidate {
+    evaluate_with(policy, title, language, requested, r, None)
+}
+
+/// Reasons that only say the name lacks language evidence: the tracker
+/// description may settle them.
+const LANGUAGE_ONLY: &[&str] =
+    &["italian_audio_not_indicated", "english_audio_not_indicated", "language_multi_unverified", "italian_subtitles_only"];
+/// Every obstacle is missing language evidence in the name.
+pub fn needs_language_evidence(c: &Candidate) -> bool {
+    !c.reasons.is_empty() && c.reasons.iter().all(|r| LANGUAGE_ONLY.contains(&r.as_str()))
+}
+
+/// `described`: audio languages read from the listing's description, which
+/// count as evidence alongside the name.
+pub fn evaluate_with(
     policy: &Policy,
     title: &Title,
     language: &str,
     requested: &[u16],
     r: &Release,
+    described: Option<release::Languages>,
 ) -> Candidate {
     let p: Parsed = release::parse(&r.name);
     let mut reasons = Vec::new();
@@ -66,7 +82,15 @@ pub fn evaluate(
     let resolution = p.resolution.or(r.implied_resolution);
     let (tm, after_title) = release::split_title(&r.name, &names(title));
     // Language evidence comes only from text after the title.
-    let lang = release::languages(&after_title);
+    let mut lang = release::languages(&after_title);
+    if let Some(d) = described {
+        let wanted = if language == "it" { d.audio_it && !lang.audio_it } else { d.audio_en && !lang.audio_en };
+        if wanted {
+            reasons.push("audio_language_from_description".into());
+        }
+        lang.audio_it |= d.audio_it;
+        lang.audio_en |= d.audio_en;
+    }
     match tm {
         TitleMatch::None => no(&mut reasons, "title_mismatch"),
         TitleMatch::Partial => {
@@ -354,6 +378,33 @@ mod tests {
         ];
         let c = eval_all(&movie(), "it", &[], &rs);
         assert!(c.iter().all(|x| x.eligible && !x.auto), "{c:#?}");
+    }
+    #[test]
+    fn description_evidence_unlocks_language_only_rejections() {
+        let mut t = show();
+        t.title = "Chernobyl".into();
+        t.original_title = "Chernobyl".into();
+        t.seasons = vec![Season { number: 1, episodes: 5 }];
+        t.year = Some(2019);
+        t.end_year = Some(2019);
+        let uhd = rel("uhd", "Chernobyl S01 2160p UHD BluRay x265 10bit HDR MeM", 30, 5);
+        let p = Policy::default();
+        let bare = evaluate(&p, &t, "it", &[1], &uhd);
+        assert!(!bare.eligible && needs_language_evidence(&bare), "{bare:?}");
+        let it = release::Languages { audio_it: true, audio_en: true, ..Default::default() };
+        let x = evaluate_with(&p, &t, "it", &[1], &uhd, Some(it));
+        assert!(x.eligible && x.auto, "{x:?}");
+        assert_eq!(x.reasons, vec!["audio_language_from_description"]);
+        assert!(!needs_language_evidence(&x));
+        let fhd = rel("fhd", "Chernobyl S01 (2019) 1080p H265 ITA ENG", 8, 7);
+        let mut c = vec![x, evaluate(&p, &t, "it", &[1], &fhd)];
+        rank(&mut c);
+        assert_eq!(c[0].release_id, "icb:uhd");
+        // English-only description: still blocked; other failures never qualify.
+        let en = release::Languages { audio_en: true, ..Default::default() };
+        assert!(!evaluate_with(&p, &t, "it", &[1], &uhd, Some(en)).eligible);
+        let sd = rel("sd", "Chernobyl S01 720p WEB", 3, 5);
+        assert!(!needs_language_evidence(&evaluate(&p, &t, "it", &[1], &sd)));
     }
     #[test]
     fn plans_seasons_and_groups_packs() {

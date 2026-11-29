@@ -121,6 +121,9 @@ pub struct Policy {
     /// Google TV Streamer is reported not to play. Off until tested.
     pub allow_dv_profile7: bool,
     pub max_active_jobs: u32,
+    /// Releases whose name carries no language evidence get their tracker
+    /// description read, for at most this many per search. 0 disables it.
+    pub description_checks: u8,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -134,6 +137,7 @@ impl Default for Policy {
             stall_hours: 12,
             allow_dv_profile7: false,
             max_active_jobs: 10,
+            description_checks: 3,
         }
     }
 }
@@ -279,6 +283,7 @@ impl Config {
             || p.min_free_bytes < 10 * GIB
             || !(1..=168).contains(&p.stall_hours)
             || !(1..=50).contains(&p.max_active_jobs)
+            || p.description_checks > 10
         {
             return Err(Error::invalid("api or policy values are out of range"));
         }

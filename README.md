@@ -96,7 +96,11 @@ A release is **rejected** if any of these is true:
 - Cam, telesync, screener, or mic/line-dubbed audio (`MD`/`LD`).
 - A disc image (BDMV/ISO/BD50…) or 3D.
 - No sign of the requested audio language (`SUB ITA` alone means English
-  audio).
+  audio). When the name is the only obstacle, the listing's description
+  (uploader template `Audio 1: ITA …` or MediaInfo `Audio #1 … Lingua:
+  Italiano`) is read for the best `policy.description_checks` (default 3, 0
+  disables) such releases. Subtitle sections never count. A failed read keeps
+  the release rejected with reason `description_unavailable`.
 - No seeders.
 - Above the size limits.
 - Suspiciously small.
@@ -122,6 +126,12 @@ excluded.
 
 A release is chosen automatically only on an exact title match. Movies also
 need a matching year. Anything else is returned for an explicit `select`.
+
+`select --force` (API: `"force": true`) downloads a release the owner has
+verified, skipping every listing filter. The job's plan records `forced` and
+the overridden reasons. The worker then reports resolution, language, Dolby
+Vision profile 7 and size findings as warnings instead of rejecting. Info-hash
+checks, path safety, "no audio at all" and the free-space reserve still apply.
 
 TMDB titles are resolved automatically only when unambiguous: a single exact
 name match, or an exact match at least 3× more popular than the next one.

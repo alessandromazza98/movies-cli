@@ -210,32 +210,51 @@ pub fn resolution_class(p: &Probe) -> u16 {
     }
 }
 /// Hard checks return Err(rejected); soft findings are returned as warnings.
-pub fn verify(p: &Probe, min_resolution: u16, language: &str, allow_dv7: bool) -> Result<Vec<String>> {
+/// `forced` (the owner chose this release explicitly) turns the quality and
+/// language rejections into warnings; an audio-less file is still rejected.
+pub fn verify(p: &Probe, min_resolution: u16, language: &str, allow_dv7: bool, forced: bool) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
-    if resolution_class(p) < min_resolution {
-        return Err(Error::rejected(
-            "resolution_below_minimum",
-            format!("Video is {}x{}, below the {min_resolution}p minimum", p.width, p.height),
-        ));
-    }
-    if p.dv_profile == Some(7) && !allow_dv7 {
-        return Err(Error::rejected(
-            "dv_profile7_unplayable",
-            "Dolby Vision profile 7 is not confirmed playable on the Google TV Streamer",
-        ));
-    }
-    let wanted: &[&str] = if language == "it" { &["ita", "it", "italian"] } else { &["eng", "en", "english"] };
-    let tagged: Vec<&String> = p.audio.iter().filter(|l| !matches!(l.as_str(), "und" | "")).collect();
+    let hard = |e: Error, warnings: &mut Vec<String>| -> Result<()> {
+        if forced {
+            warnings.push(e.code);
+            Ok(())
+        } else {
+            Err(e)
+        }
+    };
     if p.audio.is_empty() {
         return Err(Error::rejected("no_audio", "The video has no audio track"));
     }
+    if resolution_class(p) < min_resolution {
+        hard(
+            Error::rejected(
+                "resolution_below_minimum",
+                format!("Video is {}x{}, below the {min_resolution}p minimum", p.width, p.height),
+            ),
+            &mut warnings,
+        )?;
+    }
+    if p.dv_profile == Some(7) && !allow_dv7 {
+        hard(
+            Error::rejected(
+                "dv_profile7_unplayable",
+                "Dolby Vision profile 7 is not confirmed playable on the Google TV Streamer",
+            ),
+            &mut warnings,
+        )?;
+    }
+    let wanted: &[&str] = if language == "it" { &["ita", "it", "italian"] } else { &["eng", "en", "english"] };
+    let tagged: Vec<&String> = p.audio.iter().filter(|l| !matches!(l.as_str(), "und" | "")).collect();
     if tagged.is_empty() {
         warnings.push("audio_language_unverified".into());
     } else if !tagged.iter().any(|l| wanted.contains(&l.as_str())) {
-        return Err(Error::rejected(
-            "requested_audio_missing",
-            format!("No {language} audio track; tagged tracks: {}", tagged.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")),
-        ));
+        hard(
+            Error::rejected(
+                "requested_audio_missing",
+                format!("No {language} audio track; tagged tracks: {}", tagged.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")),
+            ),
+            &mut warnings,
+        )?;
     }
     Ok(warnings)
 }
@@ -383,19 +402,26 @@ mod tests {
             "side_data_list":[{"side_data_type":"DOVI configuration record","dv_profile":8}]},
             {"codec_type":"audio","tags":{"language":"ita"}},{"codec_type":"audio","tags":{"language":"eng"}}]}"#).unwrap();
         assert_eq!((resolution_class(&p), p.dv_profile), (2160, Some(8)));
-        assert!(verify(&p, 1080, "it", false).unwrap().is_empty());
+        assert!(verify(&p, 1080, "it", false, false).unwrap().is_empty());
         let mut eng = p.clone();
         eng.audio = vec!["eng".into()];
-        assert_eq!(verify(&eng, 1080, "it", false).unwrap_err().code, "requested_audio_missing");
+        assert_eq!(verify(&eng, 1080, "it", false, false).unwrap_err().code, "requested_audio_missing");
         let mut und = p.clone();
         und.audio = vec!["und".into()];
-        assert_eq!(verify(&und, 1080, "it", false).unwrap(), vec!["audio_language_unverified"]);
+        assert_eq!(verify(&und, 1080, "it", false, false).unwrap(), vec!["audio_language_unverified"]);
         let mut dv7 = p.clone();
         dv7.dv_profile = Some(7);
-        assert!(verify(&dv7, 1080, "it", false).is_err());
+        assert!(verify(&dv7, 1080, "it", false, false).is_err());
         let mut sd = p;
         (sd.width, sd.height) = (1280, 536);
-        assert_eq!(verify(&sd, 1080, "it", false).unwrap_err().code, "resolution_below_minimum");
+        assert_eq!(verify(&sd, 1080, "it", false, false).unwrap_err().code, "resolution_below_minimum");
+        // Forced: the same findings become warnings; no audio still rejects.
+        assert_eq!(verify(&eng, 1080, "it", false, true).unwrap(), vec!["requested_audio_missing"]);
+        assert_eq!(verify(&sd, 1080, "it", false, true).unwrap(), vec!["resolution_below_minimum"]);
+        assert_eq!(verify(&dv7, 1080, "it", false, true).unwrap(), vec!["dv_profile7_unplayable"]);
+        let mut mute = sd.clone();
+        mute.audio.clear();
+        assert_eq!(verify(&mute, 1080, "it", false, true).unwrap_err().code, "no_audio");
     }
     #[test]
     fn names_are_safe_and_jellyfin_friendly() {

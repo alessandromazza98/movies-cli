@@ -121,6 +121,51 @@ pub fn languages(s: &str) -> Languages {
     }
 }
 
+/// Audio-language evidence from a tracker description, one line per <br>.
+/// Only audio sections count: an uploader template ("Audio 1:" followed by
+/// "ITA AC-3 6ch") or MediaInfo ("Audio #1" ... "Lingua : Italiano").
+/// Subtitle/text/video sections and free prose are ignored, so "Sottotitoli:
+/// ITA" or a MediaInfo "Testo #1 ... Lingua : Italiano" never counts as audio.
+pub fn description_languages(text: &str) -> Languages {
+    static AUDIO_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?i)^(?:audio|traccia\s+audio|tracce\s+audio|lingua\s+audio|audio\s+language)\s*(?:#?\s*\d{1,2})?\s*(?:([:=-])\s*(.*))?$")
+    });
+    static OTHER_HEAD: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"(?i)^(?:testo|text|sottotitoli|subtitles?|subs?|video|menu|generale|general|sorgente|source|risoluzione|resolution|immagine|image|trama|plot|note|info)\b")
+    });
+    static LANGUAGE_KEY: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^(?:lingua|language)\s*:\s*(.+)$"));
+    let mut out = Languages::default();
+    let mut found = |v: &str| {
+        out.audio_it |= AUDIO_IT.is_match(v);
+        out.audio_en |= AUDIO_EN.is_match(v);
+    };
+    // None: outside audio. Some(true): the next non-empty line is the
+    // header's value ("Audio 1:" then "ITA AC-3"). Some(false): inside it.
+    let mut audio: Option<bool> = None;
+    for line in text.lines().map(|l| l.replace('\u{a0}', " ")).map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")) {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(c) = AUDIO_HEAD.captures(&line) {
+            // "Audio 1:" (template) takes its value from the next line;
+            // MediaInfo's "Audio #1" has no colon and only keyed lines count.
+            let rest = c.get(2).map_or("", |m| m.as_str()).trim();
+            found(rest);
+            audio = Some(c.get(1).is_some() && rest.is_empty());
+        } else if OTHER_HEAD.is_match(&line) {
+            audio = None;
+        } else if let Some(first) = audio {
+            if first {
+                found(&line);
+            } else if let Some(c) = LANGUAGE_KEY.captures(&line) {
+                found(&c[1]);
+            }
+            audio = Some(false);
+        }
+    }
+    out
+}
+
 pub fn parse(name: &str) -> Parsed {
     let s = name.replace('_', " ");
     let mut p = Parsed {
@@ -320,6 +365,26 @@ mod tests {
         assert_eq!(m, TitleMatch::Exact);
         assert!(!languages(&after).audio_it);
         assert!(!parse("Fargo 1996 Versione Integrale 1080p ITA").complete);
+    }
+    #[test]
+    fn reads_audio_languages_from_descriptions() {
+        // Shape of the real Chernobyl 2160p MeM listing (name has no ITA).
+        let d = "Trama bla bla italiano\nSorgente Video:\n Chernobyl.S01.2160p\n\nSorgente Audio:\n Sky\n\n\
+                 Audio 1:\n ITA AC-3 6ch @348kb/s\n\nAudio 2:\n ENG AC-3 6ch\n\nSottotitoli:\n ITA FULL, ITA FORCED\n";
+        let l = description_languages(d);
+        assert!(l.audio_it && l.audio_en);
+        let mi = "Video\nID : 1\n\nAudio #1\nID : 2\nFormato : AC-3\nTitolo : ITA\nLingua\u{a0}\u{a0}: Italiano\n\n\
+                  Audio #2\nID : 3\nLingua : Inglese\n\nTesto #1\nLingua : Italiano\n";
+        let l = description_languages(mi);
+        assert!(l.audio_it && l.audio_en);
+        assert!(description_languages("Audio: ITA AC3 5.1, ENG DTS").audio_it);
+        assert!(!description_languages("Language : Italian").audio_it);
+        // Italian subtitles, Italian prose or a title "ITA" are not audio.
+        let subs = "Audio #1\nTitolo : ITA\nLingua : English\n\nTesto #1\nLingua : Italiano\nSottotitoli:\n ITA\n";
+        let l = description_languages(subs);
+        assert!(!l.audio_it && l.audio_en);
+        assert!(!description_languages("Serie in italiano, bellissima\nSottotitoli: ITA").audio_it);
+        assert!(!description_languages("Audio 1:\n ENG DTS\nNote: italiano in arrivo").audio_it);
     }
     #[test]
     fn flags_cams_mic_dubs_discs_and_3d() {

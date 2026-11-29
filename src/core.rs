@@ -28,8 +28,18 @@ pub enum Action {
         language: Option<String>,
         idempotency_key: String,
     },
-    /// Download one specific eligible release.
-    Select { release_id: String, title_id: String, seasons: Option<Vec<u16>>, language: Option<String>, idempotency_key: String },
+    /// Download one specific eligible release. `force` is the owner's
+    /// explicit choice: listing filters are skipped and the worker reports
+    /// quality/language findings as warnings instead of rejecting.
+    Select {
+        release_id: String,
+        title_id: String,
+        seasons: Option<Vec<u16>>,
+        language: Option<String>,
+        idempotency_key: String,
+        #[serde(default)]
+        force: bool,
+    },
     Jobs {},
     Status { job_id: String },
     Retry { job_id: String },
@@ -97,6 +107,21 @@ fn ranked(c: &Config, db: &Db, t: &Title, language: &str, seasons: &[u16]) -> Re
     let rejected = db.rejected_releases()?;
     let mut cands: Vec<Candidate> =
         found.releases.iter().map(|r| select::evaluate(&c.policy, t, language, seasons, r)).collect();
+    select::rank(&mut cands);
+    // The best few releases held back only by a name without language
+    // evidence get their description read (bounded: each is one request).
+    let to_check: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, x)| select::needs_language_evidence(x) && !rejected.contains(&x.release_id))
+        .map(|(i, _)| i)
+        .take(c.policy.description_checks as usize)
+        .collect();
+    for i in to_check {
+        if let Some(r) = found.releases.iter().find(|r| r.id == cands[i].release_id) {
+            cands[i] = described(c, t, language, seasons, r, cands[i].clone());
+        }
+    }
     for x in cands.iter_mut().filter(|x| rejected.contains(&x.release_id)) {
         x.eligible = false;
         x.auto = false;
@@ -104,6 +129,29 @@ fn ranked(c: &Config, db: &Db, t: &Title, language: &str, seasons: &[u16]) -> Re
     }
     select::rank(&mut cands);
     Ok((cands, found.releases, json!(found.report)))
+}
+/// Re-evaluate with the listing's description as language evidence. A
+/// failed read keeps the name-only verdict and says so in `reasons`; it
+/// never fails the search.
+fn described(c: &Config, t: &Title, language: &str, seasons: &[u16], r: &Release, cand: Candidate) -> Candidate {
+    match trackers::description(c, r) {
+        Ok(d) => {
+            let mut x = select::evaluate_with(&c.policy, t, language, seasons, r, Some(release::description_languages(&d)));
+            if select::needs_language_evidence(&x) {
+                x.reasons.push("description_has_no_audio_language".into());
+            }
+            x
+        }
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json!({"event":"description_check_failed","level":"warning","release_id":r.id,"tracker":r.tracker,"error_code":e.code,"retryable":e.retryable})
+            );
+            let mut x = cand;
+            x.reasons.push("description_unavailable".into());
+            x
+        }
+    }
 }
 fn plan_for(t: &Title, release: &Release, seasons: &[u16]) -> Value {
     json!({
@@ -220,8 +268,8 @@ pub fn execute(c: &Config, action: Action, daily_limit: Option<u32>) -> Result<V
             Ok(json!({"status": if changed { "queued" } else { "existing" }, "title": title_json(&t), "language": l, "jobs": jobs_json(&jobs),
                 "selected": chosen, "unavailable_seasons": unavailable, "already_covered_seasons": covered}))
         }
-        Action::Select { release_id, title_id, seasons, language, idempotency_key } => {
-            let payload = serde_json::to_string(&json!({"a":"select","r":release_id,"t":title_id,"s":seasons,"l":language}))?;
+        Action::Select { release_id, title_id, seasons, language, idempotency_key, force } => {
+            let payload = serde_json::to_string(&json!({"a":"select","r":release_id,"t":title_id,"s":seasons,"l":language,"f":force}))?;
             if let Some(jobs) = db.submission(&idempotency_key, &payload)? {
                 return Ok(json!({"status": "existing", "jobs": jobs_json(&jobs)}));
             }
@@ -229,11 +277,17 @@ pub fn execute(c: &Config, action: Action, daily_limit: Option<u32>) -> Result<V
             let l = lang(c, language.as_deref())?;
             let r = db.release(&release_id)?;
             let all = seasons_for(&t, None)?;
-            let cand = select::evaluate(&c.policy, &t, &l, &all, &r);
-            if !cand.eligible {
+            let mut cand = select::evaluate(&c.policy, &t, &l, &all, &r);
+            if !force && select::needs_language_evidence(&cand) && c.policy.description_checks > 0 {
+                cand = described(c, &t, &l, &all, &r, cand);
+            }
+            if !cand.eligible && !force {
                 return Err(Error::new(
                     "release_not_eligible",
-                    format!("Release fails hard filters: {}", cand.reasons.join(", ")),
+                    format!(
+                        "Release fails hard filters: {}. If the owner has verified this release, repeat select with force: true",
+                        cand.reasons.join(", ")
+                    ),
                     5,
                 ));
             }
@@ -241,14 +295,25 @@ pub fn execute(c: &Config, action: Action, daily_limit: Option<u32>) -> Result<V
                 Kind::Movie => Vec::new(),
                 Kind::Tv => {
                     let want = seasons_for(&t, seasons.as_deref())?;
-                    let s: Vec<u16> = want.into_iter().filter(|n| cand.covers.contains(n)).collect();
-                    if s.is_empty() {
-                        return Err(Error::invalid("The release does not contain the requested seasons"));
+                    let s: Vec<u16> = want.iter().copied().filter(|n| cand.covers.contains(n)).collect();
+                    match (s.is_empty(), force) {
+                        (false, _) => s,
+                        (true, false) => return Err(Error::invalid("The release does not contain the requested seasons")),
+                        // Forced: the caller's explicit seasons win; else the
+                        // seasons the name declares.
+                        (true, true) if seasons.is_some() => want,
+                        (true, true) if !cand.covers.is_empty() => cand.covers.clone(),
+                        (true, true) => return Err(Error::invalid("The release name declares no season; repeat with explicit seasons")),
                     }
-                    s
                 }
             };
-            let new = vec![NewJob { title_id: &t.id, kind: t.kind, title: &t.title, year: t.year, seasons: s.clone(), language: &l, release: &r, plan: plan_for(&t, &r, &s) }];
+            let mut plan = plan_for(&t, &r, &s);
+            if force {
+                plan["forced"] = json!(true);
+                plan["forced_over"] = json!(cand.reasons);
+                eprintln!("{}", json!({"event":"forced_select","level":"warning","release_id":r.id,"title_id":t.id,"overridden":cand.reasons}));
+            }
+            let new = vec![NewJob { title_id: &t.id, kind: t.kind, title: &t.title, year: t.year, seasons: s.clone(), language: &l, release: &r, plan }];
             let (jobs, changed) = db.create(&idempotency_key, &payload, new, daily_limit, c.policy.max_active_jobs)?;
             Ok(json!({"status": if changed { "queued" } else { "existing" }, "title": title_json(&t), "jobs": jobs_json(&jobs), "selected": [candidate_json(&cand)]}))
         }

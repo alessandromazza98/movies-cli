@@ -88,6 +88,11 @@ fn stored_torrent(c: &Config, j: &Job, r: &Release) -> Result<Vec<u8>> {
     save_torrent(&path, &data)?;
     Ok(data)
 }
+/// The owner chose this release with `select --force`: size and quality
+/// findings are warnings. Integrity, path safety and free space still apply.
+fn forced(j: &Job) -> bool {
+    j.plan["forced"] == true
+}
 /// Files to download for the job's current seasons, within the size cap.
 fn selection(c: &Config, j: &Job, r: &Release, data: &[u8]) -> Result<(String, media::Selection)> {
     let h = torrent::info_hash(data)?;
@@ -96,7 +101,7 @@ fn selection(c: &Config, j: &Job, r: &Release, data: &[u8]) -> Result<(String, m
         Kind::Movie => c.policy.max_movie_bytes,
         Kind::Tv => c.policy.max_season_bytes.saturating_mul(j.seasons.len().max(1) as u64),
     };
-    if sel.bytes > cap {
+    if sel.bytes > cap && !forced(j) {
         return Err(Error::rejected("too_large", format!("Selected files total {} GiB, above the {} GiB limit", sel.bytes >> 30, cap >> 30)));
     }
     Ok((h, sel))
@@ -143,7 +148,7 @@ fn queued(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
     let (h, bytes, data) = match &magnet {
         Some(_) => {
             let h = r.info_hash.clone().ok_or_else(|| Error::internal("Magnet release has no info hash"))?;
-            if j.kind == Kind::Movie && r.size_bytes > c.policy.max_movie_bytes {
+            if j.kind == Kind::Movie && r.size_bytes > c.policy.max_movie_bytes && !forced(j) {
                 return Err(Error::rejected("too_large", "The listed size is above the movie limit"));
             }
             plan["metadata_wait_since"] = json!(now());
@@ -307,7 +312,7 @@ fn verifying(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
     let mut probes = Vec::new();
     let mut check = |path: &PathBuf, plan: &mut Value| -> Result<u16> {
         let probe = media::probe(path)?;
-        for w in media::verify(&probe, c.policy.min_resolution, &j.language, c.policy.allow_dv_profile7)? {
+        for w in media::verify(&probe, c.policy.min_resolution, &j.language, c.policy.allow_dv_profile7, forced(j))? {
             warn(plan, &w);
         }
         let class = media::resolution_class(&probe);

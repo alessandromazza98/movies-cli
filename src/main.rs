@@ -81,6 +81,10 @@ enum Command {
         language: Option<String>,
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Skip the listing filters (resolution, language, size, title…);
+        /// the worker reports those findings as warnings instead.
+        #[arg(long)]
+        force: bool,
     },
     Jobs,
     Status {
@@ -240,12 +244,13 @@ fn run(cli: &Cli) -> Result<Value> {
             language: language.clone(),
             idempotency_key: key(idempotency_key),
         },
-        Command::Select { release_id, title_id, seasons, language, idempotency_key } => core::Action::Select {
+        Command::Select { release_id, title_id, seasons, language, idempotency_key, force } => core::Action::Select {
             release_id: release_id.clone(),
             title_id: title_id.clone(),
             seasons: seasons.clone(),
             language: language.clone(),
             idempotency_key: key(idempotency_key),
+            force: *force,
         },
         Command::Jobs => core::Action::Jobs {},
         Command::Status { job_id } => core::Action::Status { job_id: job_id.clone() },

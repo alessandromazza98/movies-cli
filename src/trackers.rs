@@ -54,3 +54,11 @@ pub fn torrent(c: &Config, r: &Release) -> Result<Vec<u8>> {
         _ => Err(crate::error::Error::invalid("Unknown tracker for release")),
     }
 }
+
+/// Free-text description of a listing (uploader notes, MediaInfo).
+pub fn description(c: &Config, r: &Release) -> Result<String> {
+    match r.tracker.as_str() {
+        "icb" => icb::description(c, r.id.strip_prefix("icb:").unwrap_or_default()),
+        _ => Err(crate::error::Error::invalid("Unknown tracker for release")),
+    }
+}

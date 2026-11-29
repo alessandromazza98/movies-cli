@@ -112,7 +112,7 @@ fn help_document(c: &Config, role: Role) -> Value {
             "search": "Read-only TMDB lookup. Returns titles with title_id (tmdb:movie:N or tmdb:tv:N) and suggested_title_id when unambiguous. Creates nothing.",
             "releases": "Read-only tracker lookup for a title_id. Returns ranked releases with eligible/automatic flags and reasons. Creates nothing.",
             "request": "Main action. Give query (+ optional kind movie|tv, year) or title_id, optional seasons (TV, default all), optional language (it default, or en), and idempotency_key. Picks the best release automatically and creates jobs. May instead return status clarification_required (ambiguous_title: pick a title_id; or no confident release: pick a release_id and call select), no_eligible_release, not_found, or existing (already downloading/downloaded; nothing new created).",
-            "select": "Download one eligible release_id from releases/request candidates, with its title_id, optional seasons and an idempotency_key.",
+            "select": "Download one eligible release_id from releases/request candidates, with its title_id, optional seasons and an idempotency_key. Add force=true only when the user explicitly insists on that exact release despite its reasons (for example they verified Italian audio themselves): every listing filter is skipped and the worker reports quality/language problems as warnings instead of rejecting.",
             "jobs": "List jobs.",
             "status": "Read one job by job_id: state, progress, eta_seconds, result (warnings, missing_episodes, notification).",
             "retry": "Resume a failed, stalled or needs_attention job.",
@@ -123,6 +123,7 @@ fn help_document(c: &Config, role: Role) -> Value {
             "If status is clarification_required with reason ambiguous_title, ask the user which candidate they mean (title, year, kind), then call request with that title_id.",
             "If status is clarification_required for releases, present the candidates (resolution, source, size) and call select with the chosen release_id.",
             "If status is no_eligible_release, explain the reasons (for example only 720p, or no Italian audio). Offer language en only if the user wants English.",
+            "If the user names a specific release they want anyway and select fails with release_not_eligible, repeat select with force=true and the same title_id/seasons but a new idempotency_key; tell the user which reasons were overridden.",
             "After status queued, tell the user it started, then schedule a status check about eta_seconds later (at least 2 hours out if unknown). An email to Instinct will also announce ready/failed/stalled/rejected/needs_attention; always confirm with status before telling the user.",
             "When state is ready, tell the user it is in Jellyfin (Film or Serie TV). Mention result.missing_episodes or warnings if present."
         ],
@@ -143,6 +144,7 @@ fn help_document(c: &Config, role: Role) -> Value {
             "request": {"action":"request","query":"Il gladiatore","kind":"movie","idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
             "request_tv": {"action":"request","query":"Breaking Bad","kind":"tv","seasons":[1,2],"idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
             "select": {"action":"select","release_id":"icb:REPLACE","title_id":"tmdb:movie:98","idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
+            "select_forced": {"action":"select","release_id":"icb:REPLACE","title_id":"tmdb:tv:87108","seasons":[1],"force":true,"idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
             "status": {"action":"status","job_id":"REPLACE_WITH_JOB_ID"}
         },
         "errors": {

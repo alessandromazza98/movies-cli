@@ -386,6 +386,44 @@ pub fn search(c: &Config, query: &str) -> Result<Page> {
     Ok(all)
 }
 
+/// The "Descrizione" cell of a details page as plain text, one line per
+/// <br>. MediaInfo blocks are HTML-escaped twice on ICB, so their line
+/// breaks arrive as literal "<br />" text and are split here too.
+/// None when the page has no description cell (changed shape).
+pub fn parse_description(html: &str) -> Option<String> {
+    static TR: LazyLock<Selector> = LazyLock::new(|| sel("tr"));
+    const MAX: usize = 512 * 1024;
+    let doc = Html::parse_document(html);
+    let cell = doc.select(&TR).find_map(|tr| {
+        let tds: Vec<ElementRef> = tr.children().filter_map(ElementRef::wrap).filter(|e| e.value().name() == "td").collect();
+        (tds.len() >= 2 && matches!(text(&tds[0]).as_str(), "Descrizione" | "Description")).then(|| tds[1])
+    })?;
+    let mut out = String::new();
+    for node in cell.descendants() {
+        if out.len() > MAX {
+            break;
+        }
+        match node.value() {
+            scraper::Node::Text(t) => out.push_str(t),
+            scraper::Node::Element(e) if matches!(e.name(), "br" | "div" | "p" | "tr" | "li") => out.push('\n'),
+            _ => {}
+        }
+    }
+    Some(out.replace("<br />", "\n").replace("<br/>", "\n").replace("<br>", "\n"))
+}
+
+/// Description text of one listing, for language evidence the name lacks.
+pub fn description(c: &Config, id: &str) -> Result<String> {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(Error::invalid("Invalid ICB release ID"));
+    }
+    let s = Session::new(c)?;
+    let mut url = s.url("index.php")?;
+    url.query_pairs_mut().append_pair("page", "torrent-details").append_pair("id", id);
+    let html = s.page(c, url, "ICB torrent details")?;
+    parse_description(&html).ok_or_else(|| Error::upstream("Il Corsaro Blu details page changed shape (no description); the parser needs updating"))
+}
+
 pub fn torrent(c: &Config, download_url: &str) -> Result<Vec<u8>> {
     let s = Session::new(c)?;
     let url = Url::parse(download_url).map_err(|_| Error::invalid("Invalid ICB download URL"))?;
@@ -443,6 +481,35 @@ mod tests {
         assert_eq!(magnet("magnet:?xt=urn:btih:PJ7O4EHQ6RAVH2IM7D3QRDAPM4QJFHUD", "x").unwrap().0.len(), 40);
         assert!(magnet("magnet:?xt=urn:btih:zz", "x").is_none());
         assert!(magnet("https://x/?xt=urn:btih:7aacee10f0c74153e90cf8f7a08c0f6720929e83", "x").is_some_and(|(_, u)| u.starts_with("magnet:")));
+    }
+    #[test]
+    fn reads_italian_audio_from_a_real_details_page() {
+        // Untracked capture of the Chernobyl 2160p MeM listing, whose name
+        // carries no language but whose description lists ITA audio.
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/private/icb-details-chernobyl-2160p.html");
+        let Ok(html) = std::fs::read_to_string(path) else {
+            eprintln!("skipping: {path} not present");
+            return;
+        };
+        let d = parse_description(&html).unwrap();
+        let l = crate::release::description_languages(&d);
+        assert!(l.audio_it && l.audio_en, "{d}");
+    }
+    #[test]
+    fn extracts_description_text() {
+        let html = r#"<html><body><a href="logout.php">x</a><table>
+            <tr><td class="header">Nome</td><td class="lista">Chernobyl S01 2160p</td></tr>
+            <tr><td align="right" class="header" valign="top">Descrizione
+              </td><td class="lista"><div>Trama</div><br />Audio 1:<br /> ITA AC-3 6ch<br /><br />Sottotitoli:<br /> ENG
+              <table><tr><td>Audio #2&lt;br &#47;&gt;Lingua &#58; Inglese&lt;br &#47;&gt;</td></tr></table></td></tr>
+            </table></body></html>"#;
+        let d = parse_description(html).unwrap();
+        assert!(d.contains("Audio 1:\n ITA AC-3 6ch\n"), "{d}");
+        assert!(d.contains("Audio #2\nLingua : Inglese\n"), "{d}");
+        assert!(!d.contains("Chernobyl S01"));
+        let l = crate::release::description_languages(&d);
+        assert!(l.audio_it && l.audio_en);
+        assert!(parse_description("<html><table><tr><td>x</td></tr></table></html>").is_none());
     }
     #[test]
     fn parses_sizes() {
