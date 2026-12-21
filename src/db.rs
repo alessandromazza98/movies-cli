@@ -328,8 +328,14 @@ impl Db {
         let rows = s.query_map([], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
-    pub fn clear_hash(&self, id: &str) -> Result<()> {
-        self.0.execute("UPDATE jobs SET torrent_hash=NULL WHERE id=?1", [id])?;
+    /// Serialize cancellation against set_hash, before any client-side effects.
+    pub fn cancel_before_add(&self, id: &str) -> Result<()> {
+        let n = self.0.execute(
+            "UPDATE jobs SET state='cancelled', error=NULL, updated_at=unixepoch()
+             WHERE id=?1 AND torrent_hash IS NULL AND state IN ('queued','failed','rejected')", [id])?;
+        if n == 0 {
+            return Err(Error::conflict("Cancellation is only available before submission to qBittorrent. Keep private torrents seeding"));
+        }
         Ok(())
     }
 
@@ -367,7 +373,9 @@ impl Db {
         if other.is_some() {
             return Err(Error::conflict("This torrent already belongs to another job"));
         }
-        self.0.execute("UPDATE jobs SET torrent_hash=?2 WHERE id=?1", params![id, hash])?;
+        if self.0.execute("UPDATE jobs SET torrent_hash=?2 WHERE id=?1 AND state='queued'", params![id, hash])? != 1 {
+            return Err(Error::conflict("Job changed before torrent submission"));
+        }
         Ok(())
     }
     pub fn progress(&self, id: &str, progress: f64, eta: Option<i64>, client_state: &str, done: u64, moved: bool) -> Result<()> {
@@ -457,14 +465,15 @@ mod tests {
     fn release(id: &str) -> Release {
         Release {
             id: id.into(),
-            tracker: "icb".into(),
+            tracker: "shareisland".into(),
             name: "Film (2000) 2160p ITA".into(),
             size_bytes: 10,
             seeders: 1,
             leechers: 0,
-            info_hash: None,
-            download_url: String::new(),
-            magnet: None,
+            tmdb_id: None,
+            freeleech_percent: 0,
+            audio_it: false,
+            audio_en: false,
             category: None,
             implied_resolution: None,
         }
@@ -473,11 +482,28 @@ mod tests {
         NewJob { title_id: title, kind: Kind::Movie, title: "Film", year: Some(2000), seasons: vec![], language: "it", release: r, plan: json!({}) }
     }
     #[test]
+    fn cancellation_and_client_submission_are_mutually_exclusive() {
+        let d = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&crate::config::test_config(d.path())).unwrap();
+        for (id, cancel_first) in [("1", true), ("2", false)] {
+            let r = release(&format!("shareisland:{id}"));
+            let (jobs, _) = db.create(id, id, vec![new_job(&r, id)], None, 10).unwrap();
+            let job = &jobs[0].id;
+            if cancel_first {
+                db.cancel_before_add(job).unwrap();
+                assert!(db.set_hash(job, "hash").is_err());
+            } else {
+                db.set_hash(job, "hash").unwrap();
+                assert!(db.cancel_before_add(job).is_err());
+            }
+        }
+    }
+    #[test]
     fn idempotent_creation_quota_and_conditional_transitions() {
         let d = tempfile::tempdir().unwrap();
         let c = crate::config::test_config(d.path());
         let mut db = Db::open(&c).unwrap();
-        let r = release("icb:a");
+        let r = release("shareisland:a");
         let (a, fresh) = db.create("k1", "p1", vec![new_job(&r, "tmdb:movie:1")], Some(2), 10).unwrap();
         assert!(fresh);
         let (again, fresh) = db.create("k1", "p1", vec![new_job(&r, "tmdb:movie:1")], Some(2), 10).unwrap();
@@ -488,8 +514,8 @@ mod tests {
         let (reuse, fresh) = db.create("k2", "p2", vec![new_job(&r, "tmdb:movie:1")], Some(1), 10).unwrap();
         assert_eq!(reuse[0].id, a[0].id);
         assert!(!fresh);
-        let r2 = release("icb:b");
-        let r3 = release("icb:c");
+        let r2 = release("shareisland:b");
+        let r3 = release("shareisland:c");
         db.create("k3", "p3", vec![new_job(&r2, "tmdb:movie:2")], Some(2), 10).unwrap();
         assert_eq!(db.create("k4", "p4", vec![new_job(&r3, "tmdb:movie:3")], Some(2), 10).unwrap_err().code, "daily_quota_exceeded");
         assert!(db.submission("k4", "p4").unwrap().is_none(), "failed creation must not consume the key");
@@ -500,7 +526,7 @@ mod tests {
         assert_eq!(db.pending_notifications().unwrap().len(), 1);
         assert_eq!(db.live_for_title("tmdb:movie:1").unwrap().len(), 0);
         // A cancelled release can be requested again as a new job.
-        let r4 = release("icb:d");
+        let r4 = release("shareisland:d");
         let (x, _) = db.create("k5", "p5", vec![new_job(&r4, "tmdb:movie:4")], None, 10).unwrap();
         assert!(db.transition(&x[0].id, "queued", "cancelled", None, None).unwrap());
         let (y, fresh) = db.create("k6", "p6", vec![new_job(&r4, "tmdb:movie:4")], None, 10).unwrap();
@@ -511,7 +537,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = crate::config::test_config(d.path());
         let mut db = Db::open(&c).unwrap();
-        let r = release("icb:pack");
+        let r = release("shareisland:pack");
         let tv = |seasons: Vec<u16>| NewJob {
             title_id: "tmdb:tv:1", kind: Kind::Tv, title: "Show", year: Some(2008), seasons: seasons.clone(), language: "it", release: &r,
             plan: json!({"expected": seasons.iter().map(|s| json!({"season": s, "episodes": 8})).collect::<Vec<_>>()}),

@@ -74,17 +74,19 @@ pub fn episode_of(path: &str, hint: Option<u16>) -> Option<(u16, u16, u16)> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Selection {
-    /// Torrent-relative paths ("root/dir/file") to download.
+    /// Torrent-relative paths ("root/dir/file") to import.
     pub wanted: Vec<String>,
     pub bytes: u64,
     pub videos: usize,
 }
-/// Choose the metainfo file indexes worth downloading: feature videos and
+/// Choose the files to import: feature videos and
 /// subtitles for movies, requested-season episodes for TV. Everything else
-/// (samples, archives, executables, extras) is never downloaded.
+/// (samples, archives, executables, extras) is never imported.
 pub fn select_files(files: &[(String, u64)], kind: Kind, seasons: &[u16], single_season: Option<u16>) -> Result<Selection> {
     let mut wanted = Vec::new();
-    let mut bytes = 0;
+    // Private torrents must be downloaded in full, even for one requested season.
+    let bytes = files.iter().try_fold(0u64, |sum, (_, n)| sum.checked_add(*n))
+        .ok_or_else(|| Error::invalid("Torrent size overflow"))?;
     let mut videos = 0;
     for (path, size) in files {
         let keep = match (self::kind(path), kind) {
@@ -105,7 +107,6 @@ pub fn select_files(files: &[(String, u64)], kind: Kind, seasons: &[u16], single
                 videos += 1;
             }
             wanted.push(path.clone());
-            bytes += size;
         }
     }
     if videos == 0 {
@@ -116,7 +117,7 @@ pub fn select_files(files: &[(String, u64)], kind: Kind, seasons: &[u16], single
     }
     if kind == Kind::Movie && videos > 1 {
         // One feature per movie: keep the largest video (extra cuts, lower
-        // resolutions and featurettes are never downloaded) plus subtitles.
+        // resolutions and featurettes are never imported) plus subtitles.
         let size = |p: &str| files.iter().find(|(f, _)| f == p).map_or(0, |(_, s)| *s);
         let feature = wanted
             .iter()
@@ -125,7 +126,6 @@ pub fn select_files(files: &[(String, u64)], kind: Kind, seasons: &[u16], single
             .cloned()
             .expect("videos > 0");
         wanted.retain(|p| self::kind(p) != FileKind::Video || *p == feature);
-        bytes = wanted.iter().map(|p| size(p)).sum();
         videos = 1;
     }
     Ok(Selection { wanted, bytes, videos })
@@ -386,13 +386,14 @@ mod tests {
         ];
         let s = select_files(&files, Kind::Movie, &[], None).unwrap();
         assert_eq!(s.wanted, vec!["M/M.2160p.mkv", "M/M.ita.srt"]);
-        assert_eq!((s.videos, s.bytes), (1, 20 * G + MIB));
+        assert_eq!((s.videos, s.bytes), (1, 29 * G + 82 * MIB + 1));
         let tv = vec![
             ("P/S01/P.S01E01.mkv".to_string(), G),
             ("P/S02/P.S02E01.mkv".to_string(), G),
             ("P/S02/P.S02E01.ita.srt".to_string(), MIB),
         ];
         let s = select_files(&tv, Kind::Tv, &[2], None).unwrap();
+        assert_eq!(s.bytes, 2 * G + MIB);
         assert_eq!(s.wanted, vec!["P/S02/P.S02E01.mkv", "P/S02/P.S02E01.ita.srt"]);
         assert!(select_files(&files[5..], Kind::Movie, &[], None).is_err());
     }

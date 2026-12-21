@@ -100,8 +100,38 @@ fn info_bytes(data: &[u8]) -> Result<&[u8]> {
     Ok(info)
 }
 
-pub fn info_hash(data: &[u8]) -> Result<String> {
+/// Accept only a single Share Island announce URL and a private v1 swarm.
+pub fn private_hash(data: &[u8]) -> Result<String> {
     let info = info_bytes(data)?;
+    let mut p = 1;
+    let mut announce = false;
+    while data[p] != b'e' {
+        match string(data, &mut p)? {
+            b"announce" => {
+                let url = string(data, &mut p)?;
+                announce = url.strip_prefix(b"https://shareisland.org/announce/").is_some_and(|key|
+                    !key.is_empty() && key.iter().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(c)));
+            }
+            b"announce-list" | b"url-list" | b"httpseeds" | b"nodes" => return Err(bad()),
+            _ => value(data, &mut p, 0)?,
+        }
+    }
+    let mut p = 1;
+    let mut private = false;
+    while info[p] != b'e' {
+        if string(info, &mut p)? == b"private" {
+            private = length(info, &mut p)? == 1;
+        } else {
+            value(info, &mut p, 0)?;
+        }
+    }
+    if !announce || !private {
+        return Err(Error::rejected("unsafe_torrent", "Expected a private Share Island torrent"));
+    }
+    info_hash(info)
+}
+
+fn info_hash(info: &[u8]) -> Result<String> {
     // v2-only torrents need a different hash algorithm and are deliberately rejected.
     let mut p = 1;
     let mut has_pieces = false;
@@ -109,7 +139,7 @@ pub fn info_hash(data: &[u8]) -> Result<String> {
         let key = string(info, &mut p)?;
         if key == b"pieces" {
             let pieces = string(info, &mut p)?;
-            if pieces.len() % 20 != 0 {
+            if pieces.is_empty() || pieces.len() % 20 != 0 {
                 return Err(bad());
             }
             has_pieces = true;
@@ -207,6 +237,10 @@ pub fn files(data: &[u8]) -> Result<Vec<(String, u64)>> {
             .collect(),
         _ => return Err(bad()),
     };
+    if out.iter().any(|(path, _)| path.split('/').any(|part| matches!(part, "" | "." | "..")
+        || part.contains('\\') || part.chars().any(char::is_control))) {
+        return Err(bad());
+    }
     Ok(out)
 }
 
@@ -236,16 +270,34 @@ pub mod tests {
         t
     }
     #[test]
+    fn only_private_share_island_torrents() {
+        let public = sample("Film", &[("Film.mkv", 123)]);
+        assert!(private_hash(&public).is_err());
+        let build = |url: &str, extra: &str, flag: u8| {
+            let info = info_bytes(&public).unwrap();
+            let mut data = format!("d8:announce{}:{url}{extra}4:info", url.len()).into_bytes();
+            data.extend(&info[..info.len()-1]);
+            data.extend(format!("7:privatei{flag}eee").bytes());
+            data
+        };
+        let url = "https://shareisland.org/announce/example";
+        assert!(private_hash(&build(url, "", 1)).is_ok());
+        assert!(private_hash(&build(url, "", 0)).is_err());
+        assert!(private_hash(&build("https://shareisland.org.example/announce/x", "", 1)).is_err());
+        assert!(private_hash(&build(url, "13:announce-listle", 1)).is_err());
+        assert!(files(&sample("Film", &[("../file", 123)])).is_err());
+    }
+    #[test]
     fn lists_files_in_metainfo_order() {
         let t = sample("Movie", &[("Movie.mkv", 5), ("Sample/s.mkv", 2), ("info.nfo", 1)]);
         assert_eq!(
             files(&t).unwrap(),
             vec![("Movie/Movie.mkv".into(), 5), ("Movie/Sample/s.mkv".into(), 2), ("Movie/info.nfo".into(), 1)]
         );
-        assert_eq!(info_hash(&t).unwrap().len(), 40);
+        assert_eq!(info_hash(info_bytes(&t).unwrap()).unwrap().len(), 40);
         assert!(files(b"d4:infod4:name1:xee").is_err());
         let padded = sample("M", &[("M.mkv", 5), (".pad/3", 3), ("b.srt", 1)]);
         assert_eq!(files(&padded).unwrap().len(), 2);
-        assert!(info_hash(b"de").is_err());
+        assert!(private_hash(b"de").is_err());
     }
 }

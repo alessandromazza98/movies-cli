@@ -16,6 +16,7 @@ pub struct Candidate {
     pub name: String,
     pub size_bytes: u64,
     pub seeders: u64,
+    pub freeleech_percent: u8,
     pub resolution: Option<u16>,
     pub source: Option<Source>,
     pub hdr: bool,
@@ -32,7 +33,7 @@ pub struct Candidate {
     /// Machine-readable reasons for every penalty or exclusion.
     pub reasons: Vec<String>,
     #[serde(skip)]
-    score: (u16, u8, u8, u8, u8, u8, u8, u64, u64),
+    score: (u16, u8, u8, u8, u8, u8, u8, u8, u64, u64),
 }
 
 fn names(t: &Title) -> Vec<String> {
@@ -202,7 +203,7 @@ pub fn evaluate_with(
             }
         }
         Kind::Tv => {
-            if per_season > policy.max_season_bytes {
+            if r.size_bytes > policy.max_season_bytes.saturating_mul(requested.len().max(1) as u64) {
                 no(&mut reasons, "too_large");
             }
         }
@@ -213,6 +214,7 @@ pub fn evaluate_with(
         name: r.name.clone(),
         size_bytes: r.size_bytes,
         seeders: r.seeders,
+        freeleech_percent: r.freeleech_percent,
         resolution,
         source: p.source,
         hdr: p.hdr || p.dv,
@@ -233,6 +235,7 @@ pub fn evaluate_with(
             u8::from(p.hdr || p.dv),
             lang_rank,
             coverage,
+            r.freeleech_percent,
             per_season,
             r.seeders,
         ),
@@ -309,15 +312,16 @@ mod tests {
     }
     fn rel(id: &str, name: &str, gib: u64, seeders: u64) -> Release {
         Release {
-            id: format!("icb:{id}"),
-            tracker: "icb".into(),
+            id: format!("shareisland:{id}"),
+            tracker: "shareisland".into(),
             name: name.into(),
             size_bytes: gib * GIB,
             seeders,
             leechers: 0,
-            info_hash: None,
-            download_url: String::new(),
-            magnet: None,
+            tmdb_id: None,
+            freeleech_percent: 0,
+            audio_it: false,
+            audio_en: false,
             category: None,
             implied_resolution: None,
         }
@@ -326,6 +330,21 @@ mod tests {
         let mut v: Vec<_> = rs.iter().map(|r| evaluate(&Policy::default(), t, lang, req, r)).collect();
         rank(&mut v);
         v
+    }
+    #[test]
+    fn prefers_freeleech_at_equal_quality_and_rejects_mismatched_ids() {
+        let t = movie();
+        let mut r = rel("1", "Il gladiatore 2000 ITA 1080p BluRay", 5, 6);
+        r.category = Some(1);
+        r.tmdb_id = Some(98);
+        assert!(r.matches(&t));
+        assert!(!r.matches(&show()));
+        let mut free = r.clone();
+        free.id = "shareisland:2".into();
+        free.freeleech_percent = 100;
+        assert_eq!(eval_all(&t, "it", &[], &[r.clone(), free])[0].release_id, "shareisland:2");
+        r.tmdb_id = Some(99);
+        assert!(!r.matches(&t));
     }
     #[test]
     fn prefers_highest_quality_italian_release() {
@@ -339,7 +358,7 @@ mod tests {
             rel("g", "Il Gladiatore 2000 iTALiAN MD TS", 2, 90),
         ];
         let c = eval_all(&movie(), "it", &[], &rs);
-        assert_eq!(c[0].release_id, "icb:b", "{c:#?}");
+        assert_eq!(c[0].release_id, "shareisland:b", "{c:#?}");
         // Same resolution: a healthy, bigger encode beats a smaller one; a
         // 1-seeder release only wins when nothing healthy exists.
         let enc = [
@@ -348,16 +367,16 @@ mod tests {
             rel("x", "Il Gladiatore (2000) 2160p HDR ITA ENG", 58, 1),
         ];
         let ranked = eval_all(&movie(), "it", &[], &enc);
-        assert_eq!(ranked.iter().map(|x| x.release_id.as_str()).collect::<Vec<_>>(), ["icb:l", "icb:s", "icb:x"]);
+        assert_eq!(ranked.iter().map(|x| x.release_id.as_str()).collect::<Vec<_>>(), ["shareisland:l", "shareisland:s", "shareisland:x"]);
         let by = |id: &str| c.iter().find(|x| x.release_id == id).unwrap();
-        assert!(by("icb:c").reasons.contains(&"dv_profile7_risk".to_string()));
-        assert!(by("icb:d").reasons.contains(&"italian_audio_not_indicated".to_string()));
-        assert!(by("icb:e").reasons.contains(&"year_mismatch".to_string()));
-        assert!(by("icb:f").reasons.contains(&"below_min_resolution".to_string()));
-        assert!(!by("icb:g").eligible);
+        assert!(by("shareisland:c").reasons.contains(&"dv_profile7_risk".to_string()));
+        assert!(by("shareisland:d").reasons.contains(&"italian_audio_not_indicated".to_string()));
+        assert!(by("shareisland:e").reasons.contains(&"year_mismatch".to_string()));
+        assert!(by("shareisland:f").reasons.contains(&"below_min_resolution".to_string()));
+        assert!(!by("shareisland:g").eligible);
         // English request: the ENG + Sub ITA release becomes eligible.
         let c = eval_all(&movie(), "en", &[], &rs);
-        assert!(c.iter().find(|x| x.release_id == "icb:d").unwrap().auto);
+        assert!(c.iter().find(|x| x.release_id == "shareisland:d").unwrap().auto);
     }
     #[test]
     fn remux_wins_when_dolby_vision_profile7_is_allowed() {
@@ -368,7 +387,7 @@ mod tests {
         ];
         let mut c: Vec<_> = rs.iter().map(|r| evaluate(&p, &movie(), "it", &[], r)).collect();
         rank(&mut c);
-        assert_eq!(c[0].release_id, "icb:c");
+        assert_eq!(c[0].release_id, "shareisland:c");
     }
     #[test]
     fn partial_titles_and_missing_years_are_never_automatic() {
@@ -399,7 +418,7 @@ mod tests {
         let fhd = rel("fhd", "Chernobyl S01 (2019) 1080p H265 ITA ENG", 8, 7);
         let mut c = vec![x, evaluate(&p, &t, "it", &[1], &fhd)];
         rank(&mut c);
-        assert_eq!(c[0].release_id, "icb:uhd");
+        assert_eq!(c[0].release_id, "shareisland:uhd");
         // English-only description: still blocked; other failures never qualify.
         let en = release::Languages { audio_en: true, ..Default::default() };
         assert!(!evaluate_with(&p, &t, "it", &[1], &uhd, Some(en)).eligible);
@@ -416,9 +435,9 @@ mod tests {
         ];
         let c = eval_all(&show(), "it", &[1, 2, 5], &rs);
         let plan = plan_tv(&c, &[1, 2, 5]);
-        assert_eq!(plan.groups.get("icb:all"), Some(&vec![1, 2, 5]), "{plan:?}");
+        assert_eq!(plan.groups.get("shareisland:all"), Some(&vec![1, 2, 5]), "{plan:?}");
         assert!(plan.unavailable.is_empty());
-        let ep = c.iter().find(|x| x.release_id == "icb:ep").unwrap();
+        let ep = c.iter().find(|x| x.release_id == "shareisland:ep").unwrap();
         assert!(ep.reasons.contains(&"single_episode".to_string()));
         // A 2160p partial pack never beats a complete 1080p season.
         let s5 = [
@@ -427,8 +446,8 @@ mod tests {
             rel("old", "Breaking Bad (1978) S05 2160p WEB-DL ITA", 30, 8),
         ];
         let c = eval_all(&show(), "it", &[5], &s5);
-        assert_eq!(plan_tv(&c, &[5]).groups.get("icb:f"), Some(&vec![5]));
-        assert!(c.iter().find(|x| x.release_id == "icb:old").unwrap().reasons.contains(&"year_mismatch".to_string()));
+        assert_eq!(plan_tv(&c, &[5]).groups.get("shareisland:f"), Some(&vec![5]));
+        assert!(c.iter().find(|x| x.release_id == "shareisland:old").unwrap().reasons.contains(&"year_mismatch".to_string()));
         let multi = [rel("m", "Breaking Bad S01 2160p WEB-DL MULTI", 30, 8)];
         let c = eval_all(&show(), "it", &[1], &multi);
         assert!(c[0].eligible && !c[0].auto);

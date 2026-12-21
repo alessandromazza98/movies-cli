@@ -110,13 +110,13 @@ fn help_document(c: &Config, role: Role) -> Value {
             "allowed_actions":["search","releases","request","select","jobs","status","retry","cancel"]},
         "operations": {
             "search": "Read-only TMDB lookup. Returns titles with title_id (tmdb:movie:N or tmdb:tv:N) and suggested_title_id when unambiguous. Creates nothing.",
-            "releases": "Read-only tracker lookup for a title_id. Returns ranked releases with eligible/automatic flags and reasons. Creates nothing.",
+            "releases": "Read-only Share Island lookup for a title_id. Returns ranked releases with freeleech_percent, eligible/automatic flags and reasons. The full torrent downloads even for a subset of seasons. Creates nothing.",
             "request": "Main action. Give query (+ optional kind movie|tv, year) or title_id, optional seasons (TV, default all), optional language (it default, or en), and idempotency_key. Picks the best release automatically and creates jobs. May instead return status clarification_required (ambiguous_title: pick a title_id; or no confident release: pick a release_id and call select), no_eligible_release, not_found, or existing (already downloading/downloaded; nothing new created).",
-            "select": "Download one eligible release_id from releases/request candidates, with its title_id, optional seasons and an idempotency_key. Add force=true only when the user explicitly insists on that exact release despite its reasons (for example they verified Italian audio themselves): every listing filter is skipped and the worker reports quality/language problems as warnings instead of rejecting.",
+            "select": "Download one eligible release_id from releases/request candidates, with its title_id, optional seasons and an idempotency_key. Add force=true only when the user explicitly insists on that exact release despite its reasons (for example they verified Italian audio themselves): quality filters are skipped but the Share Island category and known TMDB ID must match and the worker reports quality/language problems as warnings instead of rejecting.",
             "jobs": "List jobs.",
             "status": "Read one job by job_id: state, progress, eta_seconds, result (warnings, missing_episodes, notification).",
             "retry": "Resume a failed, stalled or needs_attention job.",
-            "cancel": "Stop a job that has not placed files in the library and delete its download."
+            "cancel": "Cancel before qBittorrent submission only. Private torrents must finish downloading and seeding."
         },
         "workflow": [
             "When the user asks to watch something, call request with their words as query (and kind/year if they said it). Use a new idempotency_key per user request; reuse it only to repeat the same call after a timeout.",
@@ -143,8 +143,8 @@ fn help_document(c: &Config, role: Role) -> Value {
         "examples": {
             "request": {"action":"request","query":"Il gladiatore","kind":"movie","idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
             "request_tv": {"action":"request","query":"Breaking Bad","kind":"tv","seasons":[1,2],"idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
-            "select": {"action":"select","release_id":"icb:REPLACE","title_id":"tmdb:movie:98","idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
-            "select_forced": {"action":"select","release_id":"icb:REPLACE","title_id":"tmdb:tv:87108","seasons":[1],"force":true,"idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
+            "select": {"action":"select","release_id":"shareisland:123","title_id":"tmdb:movie:98","idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
+            "select_forced": {"action":"select","release_id":"shareisland:123","title_id":"tmdb:tv:87108","seasons":[1],"force":true,"idempotency_key":"REPLACE_WITH_UNIQUE_KEY"},
             "status": {"action":"status","job_id":"REPLACE_WITH_JOB_ID"}
         },
         "errors": {

@@ -17,7 +17,7 @@ Google TV Streamer 4K on the same LAN.
 | Language | Rust. Reuse ebook-cli's patterns: JSON envelope, exit codes, idempotency keys, SQLite jobs, worker lock, bearer-token API behind Apache. Copy them; no shared crate yet. |
 | Names | Repo `movies-cli`, binary `movies`, API `movies.example.com` → `127.0.0.1:8792`, units `movies-api` and `movies-worker`. |
 | Identity | TMDB with `it-IT` locale. The TMDB ID also names the Jellyfin folders (`[tmdbid-N]`), so matching is exact. |
-| Trackers | Direct adapters, no Prowlarr. Two adapter types cover every realistic Italian option (see below). |
+| Trackers | Share Island only, using the UNIT3D API. |
 | Playback | Jellyfin in Docker, LAN only. Jellyfin app on the Streamer, with Kodi + the Jellyfin add-on as fallback. Ubuntu's kernel has no RKMPP, so video cannot be transcoded: direct play only. Audio-only transcoding is acceptable. |
 | Audio | TV speakers. Lossless audio adds nothing, so audio codec is ignored in ranking. The only requirement is an Italian track, unless English is requested. |
 | Quality | Video only: 2160p > 1080p; Remux > BluRay encode > WEB-DL > WEBRip; HDR > SDR. Only formats confirmed playable in Phase 0 qualify (Dolby Vision profile 7 is excluded unless its HDR10 fallback works). Never below 1080p. |
@@ -27,30 +27,11 @@ Google TV Streamer 4K on the same LAN.
 | Seeding | Inherit qBittorrent's global 14-day limit, action Stop torrent. Cleanup is manual for now. |
 | Notifications | Email to Instinct's inbox when a job reaches an actionable state, plus a scheduled fallback check on Instinct's side. The email is only a wake-up signal; `status` is the source of truth. |
 
-## Trackers (checked 2026-10-31)
+## Tracker
 
-| Tracker | Type | Engine and access | Signups |
-|---|---|---|---|
-| Il Corsaro Blu | semi-private, ratioless | XBTIT, HTML, form login, no ID search | already a member |
-| Girotorrent | private, minimum ratio 0.5 | xbtitFM, HTML, form login, no ID search | **open** |
-| ilDraGoNeRo | semi-private | phpBB forum; releases are forum posts | open (poor fit: free-form posts) |
-| Share Island | private | UNIT3D JSON API, bearer token, tmdbId search | invite only |
-| ItaTorrents | private, 7-day minimum seeding | UNIT3D JSON API, tmdbId search | invite only |
-| HDTorrents.it | private, pay to download | UNIT3D JSON API | invite only |
-| Araba Fenice | private | xbtitFM, HTML, IMDb search | invite only |
-| FutureTorrent | private, pay to download | TS Special Edition, HTML | closed |
-| TrackerZero | private, pay to download | custom JSON API | unknown (signup page needs JavaScript) |
-
-Adapter types:
-
-- `xbtit_html`: Il Corsaro Blu now, plus Girotorrent if joined. Selectors are
-  configured per site and tested against saved real pages. An expired session is
-  reported as `tracker_auth_expired`, never as an empty result.
-- `unit3d_api`: Share Island, ItaTorrents and HDTorrents. All share the same
-  API: `GET /api/torrents/filter` with `tmdbId`, `seasonNumber` and `Authorization: Bearer`.
-
-Results from several trackers are merged and duplicates removed by normalized
-name and size, then ranked together.
+Share Island uses bearer authentication. Keep the token and private torrent
+files local. Download whole torrents, import only selected media, and inherit
+the 14-day seeding policy. See README.md for upgrade and account requirements.
 
 ## Architecture
 
@@ -60,7 +41,7 @@ WhatsApp → Instinct ──HTTPS + bearer──▶ Apache (movies.example.com)
                                  movies-api 127.0.0.1:8792 ── SQLite (jobs, outbox)
                                  movies-worker (systemd)
                                             │
-      TMDB ── tracker adapters ── qBittorrent (category movies-cli) ── ffprobe ── Jellyfin API ── SMTP
+      TMDB ── Share Island API ── qBittorrent (category movies-cli) ── ffprobe ── Jellyfin API ── SMTP
                                             │
           /data/downloads/movies-cli ──hardlink──▶ /data/media/{movies,tv}
                                                               │
@@ -73,9 +54,8 @@ WhatsApp → Instinct ──HTTPS + bearer──▶ Apache (movies.example.com)
 
 1. **Identify.** Look up the title on TMDB in Italian and get candidates with year
    and type. Ambiguous results return `clarification_required`.
-2. **Search.** ICB by Italian and original title in its UHD (25), Movie 1080p (13)
-   and TV 1080p (19) categories. UNIT3D trackers by `tmdbId`. Release IDs look
-   like `icb:<id>`, `giro:<id>`, `si:<id>`.
+2. **Search.** Use the TMDB ID first and fall back to title searches on Share
+   Island. Use `shareisland:<id>` for release selection.
 3. **Parse and filter.** Read resolution, source, HDR or Dolby Vision, codec,
    audio languages (`ITA`, `iTA-ENG`, `MULTI`), season and episode (`S01E01`,
    `1x01`, `Stagione 1`, `Completa`) and year from the release name. Reject a
@@ -90,8 +70,8 @@ WhatsApp → Instinct ──HTTPS + bearer──▶ Apache (movies.example.com)
 4. **Rank** by the quality order above, then by seeders.
 5. **Download.**
    - Check free space first: torrent size plus the reserve.
-   - Fetch the `.torrent` from the tracker itself. If a link points to a
-     third-party cache, its info hash must match the tracker's listing.
+   - Fetch the private torrent from Share Island. Validate its announce URL,
+     private flag, contents and size before submission.
    - Add it in category `movies-cli`.
 6. **Verify.** ffprobe must find an Italian audio track and the promised
    resolution.
@@ -146,7 +126,7 @@ CLI:
 
 - `search "Il Gladiatore" [--type movie|tv] [--year 2000]`
 - `request tmdb:movie:98 | tmdb:tv:1396 --seasons 1,2 [--language it|en]`
-- `select icb:123 --for tmdb:movie:98`
+- `select shareisland:123 --title-id tmdb:movie:98`
 - `jobs`, `status JOB`, `retry JOB`, `cancel JOB`
 - `check`, `setup`, `worker`, `serve`
 
@@ -154,18 +134,17 @@ Every mutating command takes `--idempotency-key`.
 
 API: `POST /v1/operations` and `GET /v1/help`, as in ebook-cli.
 
-- The restricted token (Instinct) may call `search`, `request`, `select`,
-  `jobs` and `status`.
-- `retry` and `cancel` are owner-only.
-- `status` reports progress, speed, ETA and free disk space.
+- The restricted token can perform release searches and job operations
+  within the configured rate and daily job limits. Cancellation is available
+  only before the worker reserves the hash for qBittorrent.
 
 ## Reliability
 
-- **Timeouts:** TMDB 10 s, qBittorrent 10 s, tracker 15 s, ffprobe 60 s.
+- **Timeouts:** TMDB 10 s, qBittorrent 10 s, tracker search 15 s per page, torrent calls 20 s each, ffprobe 120 s.
 - **Retries:** limited in number, exponential backoff with jitter, only on
   network errors, 5xx and 429. Never on 4xx authentication errors.
-- **Tracker etiquette:** at most one request every 2 s, a few minutes of search
-  caching, and at most one re-login every 10 minutes.
+- Share Island requests share a four-page budget per search. A rate limit
+  surfaces as a dependency error. The worker backs off on transient failures.
 - **Health:** `/health/live` checks only the process. `/health/ready` fails when
   the database, qBittorrent, the library folder or the free-space reserve is
   broken.
@@ -196,13 +175,8 @@ A cleanup operation is a later iteration.
 
 **Phase 0: checks before writing code**
 - [ ] User: create a TMDB account and an API Read Access Token.
-- [ ] User: put the ICB credentials into the 0600 config, never into chat.
+- [ ] User: put the Share Island token into the 0600 config, never into chat.
 - [ ] User: create a Gmail app password for movies-cli.
-- [ ] ICB: save real search, detail and download pages for tests. Read the
-      rules on automated access and seeding. Set 100 torrents per page in the
-      profile.
-- [ ] ICB: find out where downloads come from (`download.php`, a magnet link, or
-      a cache) and whether the torrents are flagged private.
 - [ ] Playback test on the Streamer: 4K HEVC HDR10, Dolby Vision profile 8,
       Dolby Vision profile 7 remux, DTS-HD and TrueHD audio, PGS subtitles. The
       results define "confirmed playable".
@@ -218,7 +192,7 @@ A cleanup operation is a later iteration.
 - [ ] Install ffmpeg on the host for ffprobe.
 
 **Phase 2: v1 CLI for movies.** Config, setup and check; TMDB; the
-`xbtit_html` adapter (ICB); the release-name parser and ranking, tested with real
+Share Island API client; the release-name parser and ranking, tested with real
 Italian release names; the worker (download, verify, import, Jellyfin, outbox).
 
 **Phase 3: TV series.** Season packs, episode mapping, requests for several
@@ -227,9 +201,6 @@ seasons, explicit partial results.
 **Phase 4: agent API.** Apache vhost with Let's Encrypt, OpenAPI, `/v1/help`,
 restricted token and quotas. Register the API in Instinct and set up its
 fallback check.
-
-**Phase 5: more trackers.** Girotorrent via `xbtit_html` if joined; the
-`unit3d_api` adapter when a Share Island or ItaTorrents invite arrives.
 
 **Later:** cleanup operation (Jellyfin played status plus seeding done);
 following series that are still airing.

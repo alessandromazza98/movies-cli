@@ -40,14 +40,12 @@ fn default_tmdb_language() -> String {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Trackers {
-    pub icb: Option<Icb>,
+    pub shareisland: ShareIsland,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Icb {
-    pub base_url: String,
-    pub username: String,
-    pub password: String,
+pub struct ShareIsland {
+    pub api_token: String,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -242,17 +240,9 @@ impl Config {
         if !filled(&self.jellyfin.api_key) || !self.jellyfin.api_key.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err(Error::invalid("Configure jellyfin.api_key"));
         }
-        let Some(icb) = &self.trackers.icb else {
-            return Err(Error::invalid("Configure at least one tracker"));
-        };
-        let u = origin(&icb.base_url, "Il Corsaro Blu", true)?;
-        if !matches!(u.host_str(), Some("ilcorsaroblu.org" | "www.ilcorsaroblu.org")) {
-            return Err(Error::invalid("Il Corsaro Blu must use its official origin"));
-        }
-        if !filled(&icb.username) || !filled(&icb.password) {
-            return Err(Error::invalid(
-                "Configure trackers.icb.username and trackers.icb.password",
-            ));
+        let key = &self.trackers.shareisland.api_token;
+        if !filled(key) || key.len() > 8192 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Error::invalid("Configure trackers.shareisland.api_token"));
         }
         if let Some(n) = &self.notify {
             if !matches!(n.smtp.tls.as_str(), "starttls" | "tls") || n.smtp.host.is_empty() {
@@ -294,9 +284,6 @@ impl Config {
         fs::set_permissions(&self.state_dir, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }
-    pub fn icb(&self) -> &Icb {
-        self.trackers.icb.as_ref().expect("validated")
-    }
     pub fn local_job_dir(&self, job_id: &str) -> PathBuf {
         self.qbittorrent.local_dir.join(job_id)
     }
@@ -314,11 +301,7 @@ pub fn test_config(root: &Path) -> Config {
             language: "it-IT".into(),
         },
         trackers: Trackers {
-            icb: Some(Icb {
-                base_url: "https://ilcorsaroblu.org/".into(),
-                username: "user".into(),
-                password: "pass".into(),
-            }),
+            shareisland: ShareIsland { api_token: "test-key".into() },
         },
         qbittorrent: Qbit {
             url: "http://127.0.0.1:1/".into(),

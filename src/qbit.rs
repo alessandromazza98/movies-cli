@@ -93,7 +93,7 @@ impl<'a> Qb<'a> {
         }
         Ok(())
     }
-    /// Add stopped, so unwanted files can be deselected before any download.
+    /// Add stopped, to validate the complete file list before downloading.
     pub fn add_stopped(&self, data: Vec<u8>, job_id: &str) -> Result<()> {
         let q = &self.c.qbittorrent;
         let form = reqwest::blocking::multipart::Form::new()
@@ -122,44 +122,15 @@ impl<'a> Qb<'a> {
         }
         Err(Error::dependency("qBittorrent torrent add; the next tick reconciles by info hash"))
     }
-    /// Add a magnet that stops as soon as metadata arrives, so files can be
-    /// deselected before any payload is downloaded.
-    pub fn add_magnet(&self, magnet: &str, job_id: &str) -> Result<()> {
-        if !magnet.starts_with("magnet:?xt=urn:btih:") || magnet.len() > 8192 {
-            return Err(Error::invalid("Invalid magnet URI"));
-        }
-        let q = &self.c.qbittorrent;
-        let savepath = self.c.remote_job_dir(job_id).to_string_lossy().to_string();
-        self.post(
-            "torrents/add",
-            &[
-                ("urls", magnet),
-                ("category", &q.category),
-                ("savepath", &savepath),
-                ("autoTMM", "false"),
-                ("stopped", "false"),
-                ("stopCondition", "MetadataReceived"),
-                ("contentLayout", "Original"),
-                ("ratioLimit", "-2"),
-                ("seedingTimeLimit", "-2"),
-                ("inactiveSeedingTimeLimit", "-2"),
-            ],
-        )
-    }
-    /// The .torrent qBittorrent built from magnet metadata.
-    pub fn export(&self, hash: &str) -> Result<Vec<u8>> {
-        let r = http::send(self.http.get(url(self.c, "torrents/export")).query(&[("hash", hash)]), "qBittorrent export")?;
-        http::body(r, 8 * 1024 * 1024, "qBittorrent export")
-    }
     pub fn files(&self, hash: &str) -> Result<Vec<Value>> {
         let v = self.get("torrents/files", &[("hash", hash)])?;
         v.as_array().cloned().ok_or_else(|| Error::upstream("qBittorrent file list must be an array"))
     }
-    /// Set the priority (0 = skip, 1 = normal) of files by qBittorrent index.
-    pub fn priority(&self, hash: &str, indexes: &[u64], priority: u8) -> Result<()> {
+    /// Restore normal priority for every file of a private torrent.
+    pub fn enable_files(&self, hash: &str, indexes: &[u64]) -> Result<()> {
         for chunk in indexes.chunks(200) {
             let ids = chunk.iter().map(u64::to_string).collect::<Vec<_>>().join("|");
-            self.post("torrents/filePrio", &[("hash", hash), ("id", &ids), ("priority", &priority.to_string())])?;
+            self.post("torrents/filePrio", &[("hash", hash), ("id", &ids), ("priority", "1")])?;
         }
         Ok(())
     }
@@ -172,8 +143,5 @@ impl<'a> Qb<'a> {
     }
     pub fn reannounce(&self, hash: &str) -> Result<()> {
         self.post("torrents/reannounce", &[("hashes", hash)])
-    }
-    pub fn delete_with_files(&self, hash: &str) -> Result<()> {
-        self.post("torrents/delete", &[("hashes", hash), ("deleteFiles", "true")])
     }
 }

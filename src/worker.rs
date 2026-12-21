@@ -9,7 +9,7 @@ use crate::{
     release,
     tmdb::Kind,
     torrent,
-    trackers::{self, Release},
+    shareisland, trackers::Release,
 };
 use fs2::FileExt;
 use lettre::Transport;
@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -24,7 +26,7 @@ use std::{
 const MAX_TRANSIENT_FAILURES: u32 = 8;
 const PUBLISH_TIMEOUT_SECS: i64 = 1800;
 const REFRESH_EVERY_SECS: i64 = 300;
-const METADATA_TIMEOUT_SECS: i64 = 6 * 3600;
+
 
 pub fn lock(c: &Config) -> Result<fs::File> {
     c.init_dirs()?;
@@ -68,9 +70,10 @@ fn torrent_path(c: &Config, j: &Job) -> PathBuf {
 }
 fn save_torrent(path: &std::path::Path, data: &[u8]) -> Result<()> {
     fs::create_dir_all(path.parent().expect("torrents dir"))?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, data)?;
-    fs::File::open(&tmp)?.sync_all()?;
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    file.write_all(data)?;
+    file.sync_all()?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -80,11 +83,8 @@ fn stored_torrent(c: &Config, j: &Job, r: &Release) -> Result<Vec<u8>> {
     if path.exists() {
         return Ok(fs::read(&path)?);
     }
-    let data = trackers::torrent(c, r)?;
-    let h = torrent::info_hash(&data)?;
-    if r.info_hash.as_deref().is_some_and(|expected| expected != h) {
-        return Err(Error::rejected("torrent_mismatch", "Downloaded .torrent does not match the tracker listing's info hash"));
-    }
+    let data = shareisland::torrent(c, r)?;
+    torrent::private_hash(&data)?;
     save_torrent(&path, &data)?;
     Ok(data)
 }
@@ -93,23 +93,30 @@ fn stored_torrent(c: &Config, j: &Job, r: &Release) -> Result<Vec<u8>> {
 fn forced(j: &Job) -> bool {
     j.plan["forced"] == true
 }
-/// Files to download for the job's current seasons, within the size cap.
+/// Check the full torrent size and select the media to import.
 fn selection(c: &Config, j: &Job, r: &Release, data: &[u8]) -> Result<(String, media::Selection)> {
-    let h = torrent::info_hash(data)?;
-    let sel = media::select_files(&torrent::files(data)?, j.kind, &j.seasons, season_hint(r))?;
+    let h = torrent::private_hash(data)?;
+    if j.torrent_hash.as_ref().is_some_and(|expected| expected != &h) {
+        return Err(Error::rejected("torrent_mismatch", "Stored torrent differs from the job hash"));
+    }
+    let files = torrent::files(data)?;
+    let sel = media::select_files(&files, j.kind, &j.seasons, season_hint(r))?;
+    if sel.bytes != r.size_bytes {
+        return Err(Error::rejected("torrent_mismatch", "Torrent size differs from the Share Island listing"));
+    }
     let cap = match j.kind {
         Kind::Movie => c.policy.max_movie_bytes,
         Kind::Tv => c.policy.max_season_bytes.saturating_mul(j.seasons.len().max(1) as u64),
     };
     if sel.bytes > cap && !forced(j) {
-        return Err(Error::rejected("too_large", format!("Selected files total {} GiB, above the {} GiB limit", sel.bytes >> 30, cap >> 30)));
+        return Err(Error::rejected("too_large", format!("Full torrent totals {} GiB, above the {} GiB limit", sel.bytes >> 30, cap >> 30)));
     }
     Ok((h, sel))
 }
 fn ensure_space(c: &Config, qb: &Qb, h: &str, bytes: u64) -> Result<()> {
     let free = fs2::available_space(&c.qbittorrent.local_dir)?;
     let pending = qb.pending_bytes(h)?;
-    let need = bytes + pending + c.policy.min_free_bytes;
+    let need = bytes.saturating_add(pending).saturating_add(c.policy.min_free_bytes);
     if free < need {
         return Err(Error::new(
             "insufficient_space",
@@ -122,70 +129,29 @@ fn ensure_space(c: &Config, qb: &Qb, h: &str, bytes: u64) -> Result<()> {
     }
     Ok(())
 }
-/// A cancel landed while this step had side effects in flight: undo them.
-fn abandon(c: &Config, db: &Db, j: &Job, h: &str) -> Result<()> {
-    if db.job(&j.id)?.state != "cancelled" {
-        return Ok(());
-    }
-    let qb = Qb::connect(c)?;
-    if let Some(info) = qb.info(h)? {
-        qb.owned(&info, &j.id)?;
-        qb.delete_with_files(h)?;
-    }
-    db.clear_hash(&j.id)?;
-    eprintln!("{}", json!({"event":"cancelled_torrent_removed","job_id":j.id}));
-    Ok(())
-}
-
 fn queued(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
     let r = plan_release(j)?;
     let qb = Qb::connect(c)?;
     qb.category(false)?;
     let mut plan = j.plan.clone();
-    // Magnet-only listings: metadata (and the real file list) arrives from
-    // the swarm in `adding`; until then the listing size is the estimate.
-    let magnet = r.magnet.clone().filter(|_| !torrent_path(c, j).exists());
-    let (h, bytes, data) = match &magnet {
-        Some(_) => {
-            let h = r.info_hash.clone().ok_or_else(|| Error::internal("Magnet release has no info hash"))?;
-            if j.kind == Kind::Movie && r.size_bytes > c.policy.max_movie_bytes && !forced(j) {
-                return Err(Error::rejected("too_large", "The listed size is above the movie limit"));
-            }
-            plan["metadata_wait_since"] = json!(now());
-            (h, r.size_bytes, None)
-        }
-        None => {
-            let data = stored_torrent(c, j, &r)?;
-            let (h, sel) = selection(c, j, &r, &data)?;
-            let bytes = sel.bytes;
-            plan["selection"] = json!(sel);
-            (h, bytes, Some(data))
-        }
-    };
+    let data = stored_torrent(c, j, &r)?;
+    let (h, sel) = selection(c, j, &r, &data)?;
+    let bytes = sel.bytes;
+    plan["selection"] = json!(sel);
+    let existing = qb.info(&h)?;
+    if let Some(info) = &existing {
+        qb.owned(info, &j.id)?;
+    } else {
+        ensure_space(c, &qb, &h, bytes)?;
+    }
     db.set_hash(&j.id, &h)?;
-    match qb.info(&h)? {
-        Some(existing) => qb.owned(&existing, &j.id)?,
-        None => {
-            ensure_space(c, &qb, &h, bytes)?;
-            if db.job(&j.id)?.state != "queued" {
-                return Ok(()); // Cancelled while this tick was busy elsewhere.
-            }
-            match (data, &magnet) {
-                (Some(d), _) => qb.add_stopped(d, &j.id)?,
-                (None, Some(m)) => qb.add_magnet(m, &j.id)?,
-                (None, None) => return Err(Error::internal("No torrent source")),
-            }
-        }
+    if existing.is_none() {
+        qb.add_stopped(data, &j.id)?;
     }
-    if !db.transition(&j.id, "queued", "adding", None, Some(&plan))? {
-        abandon(c, db, j, &h)?;
-    }
-    Ok(())
+    move_to(db, j, "adding", Some(&plan))
 }
 
-/// Select files by path (never by position: qBittorrent hides padding
-/// files), enable them, skip everything else, then start. Also re-run when a
-/// season-pack job is extended to more seasons.
+/// Validate import paths against qBittorrent and enable every file before starting.
 fn adding(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
     let h = hash(j)?;
     let r = plan_release(j)?;
@@ -193,60 +159,41 @@ fn adding(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
     let info = qb.info(h)?.ok_or_else(|| Error::dependency("qBittorrent has not listed the added torrent yet"))?;
     qb.owned(&info, &j.id)?;
     let path = torrent_path(c, j);
-    if !path.exists() {
-        if info["state"].as_str().is_some_and(|s| s.contains("metaDL")) {
-            let since = j.plan["metadata_wait_since"].as_i64().unwrap_or_else(now);
-            if now() - since > METADATA_TIMEOUT_SECS {
-                let e = Error::new(
-                    "metadata_unavailable",
-                    format!("No peer delivered the torrent metadata in {} hours; retry to keep waiting or select another release", METADATA_TIMEOUT_SECS / 3600),
-                    4,
-                );
-                db.transition(&j.id, "adding", "stalled", Some(&e), None)?;
-            }
-            return Ok(());
-        }
-        let data = qb.export(h)?;
-        if torrent::info_hash(&data)? != h {
-            return Err(Error::rejected("torrent_mismatch", "Exported metadata does not match the listed info hash"));
-        }
-        save_torrent(&path, &data)?;
-    }
     let data = fs::read(&path)?;
     let (_, sel) = selection(c, j, &r, &data)?;
     let files = qb.files(h)?;
     if files.is_empty() {
         return Err(Error::dependency("qBittorrent file list is not ready yet"));
     }
-    let before = j.plan["selection"]["bytes"].as_u64().unwrap_or(sel.bytes);
-    if sel.bytes > before {
-        ensure_space(c, &qb, h, sel.bytes - before)?;
-    }
     let wanted: BTreeSet<&str> = sel.wanted.iter().map(String::as_str).collect();
-    let (mut on, mut off) = (Vec::new(), Vec::new());
+    let mut indexes = Vec::new();
+    let mut matched = BTreeSet::new();
     for f in &files {
         let (Some(i), Some(name)) = (f["index"].as_u64(), f["name"].as_str()) else {
             return Err(Error::upstream("qBittorrent file entry lacks index or name"));
         };
-        if wanted.contains(name) { on.push(i) } else { off.push(i) }
+        indexes.push(i);
+        if wanted.contains(name) { matched.insert(name); }
     }
-    if on.len() != wanted.len() {
+    if matched != wanted {
         return Err(Error::upstream(format!(
             "qBittorrent lists {} of the {} selected files by name; the torrent layout differs from its metainfo",
-            on.len(),
+            matched.len(),
             wanted.len()
         )));
     }
-    qb.priority(h, &off, 0)?;
-    qb.priority(h, &on, 1)?;
+    if files.iter().any(|f| f["priority"].as_u64().unwrap_or(0) == 0) {
+        qb.enable_files(h, &indexes)?;
+        let updated = qb.files(h)?;
+        if updated.len() != files.len() || updated.iter().any(|f| f["priority"].as_u64().unwrap_or(0) == 0) {
+            return Err(Error::dependency("qBittorrent has not enabled every file for the private torrent"));
+        }
+    }
     qb.start(h)?;
     db.touch_progress(&j.id)?;
     let mut plan = j.plan.clone();
     plan["selection"] = json!(sel);
-    if !db.transition(&j.id, "adding", "downloading", None, Some(&plan))? {
-        abandon(c, db, j, h)?;
-    }
-    Ok(())
+    move_to(db, j, "downloading", Some(&plan))
 }
 
 fn downloading(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
@@ -292,11 +239,15 @@ fn verifying(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
     let root = c.local_job_dir(&j.id);
     let mut videos: Vec<(String, u64, PathBuf)> = Vec::new();
     let mut subs: Vec<(String, PathBuf)> = Vec::new();
-    for f in files.iter().filter(|f| f["priority"].as_u64().unwrap_or(0) > 0) {
+    let selection: media::Selection = serde_json::from_value(j.plan["selection"].clone())
+        .map_err(|_| Error::internal("Job plan has no import selection"))?;
+    let mut wanted: BTreeSet<_> = selection.wanted.iter().map(String::as_str).collect();
+    for f in &files {
         let name = f["name"].as_str().ok_or_else(|| Error::upstream("qBittorrent file entry has no name"))?.to_string();
         if f["progress"].as_f64().unwrap_or(0.) < 0.9999 {
             return Err(Error::dependency("A selected file is not complete yet"));
         }
+        if !wanted.remove(name.as_str()) { continue; }
         let path = media::contained(&root, &name)?;
         match media::kind(&name) {
             media::FileKind::Video => videos.push((name, f["size"].as_u64().unwrap_or(0), path)),
@@ -304,6 +255,7 @@ fn verifying(c: &Config, db: &mut Db, j: &Job) -> Result<()> {
             media::FileKind::Other => {}
         }
     }
+    if !wanted.is_empty() { return Err(Error::upstream("Missing selected files in qBittorrent")); }
     let p = release::parse(&r.name);
     let tmdb_id = j.plan["tmdb_id"].as_u64().ok_or_else(|| Error::internal("Job plan has no TMDB ID"))?;
     let folder = media::title_folder(&j.title, j.year, tmdb_id);

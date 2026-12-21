@@ -3,7 +3,7 @@
 Rust CLI, SQLite worker and authenticated HTTP API that runs this chain:
 
 1. Find a movie or TV series on TMDB (Italian metadata).
-2. Choose the best release on Il Corsaro Blu: Italian audio, at least 1080p,
+2. Choose the best release on Share Island: Italian audio, at least 1080p,
    2160p preferred.
 3. Download it with qBittorrent.
 4. Verify the files with ffprobe.
@@ -22,7 +22,7 @@ movies search "Il gladiatore" [--kind movie|tv] [--year 2000]
 movies releases tmdb:movie:98 [--seasons 1,2] [--language it|en]
 movies request "Il gladiatore" [--kind movie] [--idempotency-key K]
 movies request --title-id tmdb:tv:1396 --seasons 1,2
-movies select icb:<hash> --title-id tmdb:movie:98
+movies select shareisland:123 --title-id tmdb:movie:98
 movies jobs | status JOB | retry JOB | cancel JOB
 movies check [--create-category]
 movies worker [--once]
@@ -51,36 +51,26 @@ Other exit codes:
 | 6 | Content rejected |
 | 7 | Local storage or internal failure |
 
-## Il Corsaro Blu
+## Share Island
 
-The adapter logs in with the form login and keeps the session cookie in
-`state/icb-session`. An expired or rejected session is an error
-(`tracker_auth_failed` / `tracker_auth_expired`), never an empty result.
-After a failed login it waits 10 minutes before trying again, to avoid
-lockouts.
+Use the API key from the Share Island account settings. In the private
+mode-0600 config, replace the entire trackers section with
 
-- **What it searches:** HD-capable categories only (UHD, 1080p, BDRip,
-  generic film/TV, anime, cartoons, documentaries).
-- **Paging:** most-seeded first, up to 4 result pages; `truncated` reports
-  anything beyond that.
-- **Query normalization:** queries are normalized because the site's search
-  finds nothing for "l'ultimo samurai" but matches "l ultimo samurai".
-- **Pacing:** at most one request every 2 s.
+```json
+{"trackers":{"shareisland":{"api_token":"FILL_ME"}}}
+```
 
-Most listings are **magnet links to public torrents**, not `.torrent` files
-from the site. Their tracker lists are mangled, so each magnet is rebuilt
-from its info hash, the name, and the well-formed announce URLs found in the
-list. Magnet jobs:
+Search uses the Share Island API with a TMDB ID and movie or TV categories.
+If the ID yields no matches, the CLI tries the Italian and original titles.
+All queries share a four-page budget. Authentication, rate limits and malformed
+responses surface as dependency errors. The worker refreshes the selected
+listing by ID and checks its identity and size before fetching its private
+torrent. Personalized links and raw descriptions stay out of SQLite.
+Treat the state directory and .torrent files as account secrets.
 
-1. are added to qBittorrent with `stopCondition=MetadataReceived`;
-2. wait up to 6 h for metadata (otherwise `stalled` with
-   `metadata_unavailable`);
-3. export the `.torrent` from qBittorrent and check its info hash;
-4. then follow the same file selection as `.torrent` releases.
-
-Rows that do have a `download.php?id=<info hash>` link are fetched from the
-site with the session cookie and checked against that hash. Public swarms
-show the home IP address to every peer.
+Before upgrading, drain active jobs and back up the database and config.
+Restart both services together. Existing jobs remain visible. Use a fresh
+release search for new selections. Never retry historical tracker jobs.
 
 ## Selection policy
 
@@ -99,8 +89,7 @@ A release is **rejected** if any of these is true:
   audio). When the name is the only obstacle, the listing's description
   (uploader template `Audio 1: ITA …` or MediaInfo `Audio #1 … Lingua:
   Italiano`) is read for the best `policy.description_checks` (default 3, 0
-  disables) such releases. Subtitle sections never count. A failed read keeps
-  the release rejected with reason `description_unavailable`.
+  disables) such releases. Subtitle sections never count.
 - No seeders.
 - Above the size limits.
 - Suspiciously small.
@@ -116,8 +105,9 @@ Eligible releases are ranked by, in order:
 5. HDR
 6. Explicit `ITA` over `MULTI`
 7. Requested-season coverage
-8. Size (the best available hint of bitrate)
-9. Seeders
+8. Higher freeleech percentage
+9. Size (the best available hint of bitrate)
+10. Seeders
 
 Language evidence is read only after the title, with subtitle lists ("Subs
 ENG ITA", "SUBITA", "Multi-Sub") removed first. A release marked only `MULTI`
@@ -128,7 +118,7 @@ A release is chosen automatically only on an exact title match. Movies also
 need a matching year. Anything else is returned for an explicit `select`.
 
 `select --force` (API: `"force": true`) downloads a release the owner has
-verified, skipping every listing filter. The job's plan records `forced` and
+verified. The category and any known TMDB ID must still match. The job's plan records `forced` and
 the overridden reasons. The worker then reports resolution, language, Dolby
 Vision profile 7 and size findings as warnings instead of rejecting. Info-hash
 checks, path safety, "no audio at all" and the free-space reserve still apply.
@@ -141,8 +131,9 @@ name match, or an exact match at least 3× more popular than the next one.
 `queued` → `adding` → `downloading` → `verifying` → `importing` →
 `publishing` → `ready`
 
-- **adding:** the torrent is added stopped. Samples, archives, executables,
-  extras and unrequested seasons are deselected before anything downloads.
+- **adding** checks file paths while the torrent is stopped. All files download
+  and seed, including extras and unrequested seasons. Only requested media and
+  matching subtitles are considered for import.
 - **verifying:** ffprobe checks the resolution, the requested audio language
   and the Dolby Vision profile.
 - **importing:** files are hardlinked into
@@ -164,8 +155,8 @@ Other states:
   to 30 min). A job fails after 8 consecutive transient failures.
 - **Retry command:** `retry` resumes `failed` (from queued, reconciling by info
   hash), `stalled` (keeps downloading) and `needs_attention` (re-verifies).
-- **Cancel command:** `cancel` deletes the download only when nothing has been
-  placed in the library yet.
+- `cancel` is available only before the worker reserves the torrent hash for
+  submission. After that, removal could interrupt required seeding.
 
 Each step is idempotent: the info hash is persisted before the add, and
 hardlinks are no-ops when they already exist.
@@ -225,7 +216,11 @@ mounted read-only into Jellyfin as `/media`.
 
 - **Hardlinks:** both trees must be on one filesystem, and the worker unit
   writes through a single `/data` mount for the same reason.
-- **Seeding:** torrents inherit qBittorrent's global 14-day limit.
+- Torrents inherit the server's 14-day seeding limit. Keep ratio and inactive
+  seeding cutoffs disabled. Share Island requires a global ratio of at least
+  0.4 and 144 hours of seeding within 60 days after crossing 5% downloaded,
+  including freeleech. Monitor credited time on the tracker before cleanup.
+  A local `request` selects existing releases and creates no tracker request.
 - **Freeing space:** delete **both** the torrent (with files) in qBittorrent
   and the library folder.
 - **Space check:** before adding, the worker requires the new download, plus

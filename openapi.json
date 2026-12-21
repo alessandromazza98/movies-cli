@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Movies API",
-    "version": "0.1.3",
+    "version": "0.2.0",
     "description": "Find movies and TV series (mostly Italian audio), download the best release (2160p preferred, never below 1080p) and add it to the home Jellyfin library. Call GET /v1/help first: it explains the workflow, states and limits for this credential."
   },
   "servers": [
@@ -347,7 +347,7 @@
           },
           "release_id": {
             "type": "string",
-            "pattern": "^icb:[a-z0-9]{1,64}$"
+            "pattern": "^shareisland:[1-9][0-9]{0,19}$"
           },
           "title_id": {
             "type": "string",
@@ -381,7 +381,7 @@
           "force": {
             "type": "boolean",
             "default": false,
-            "description": "Only when the user explicitly insists on this exact release (e.g. they verified Italian audio themselves). Skips all listing filters; the worker reports quality/language findings as warnings instead of rejecting."
+            "description": "Only when the user explicitly insists on this exact release (e.g. they verified Italian audio themselves). Requires matching Share Island category and known TMDB ID. Overrides quality filters; the worker reports quality/language findings as warnings instead of rejecting."
           }
         }
       },
@@ -437,7 +437,7 @@
       "cancel": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Stop a job that has not placed files in the library and delete its download.",
+        "description": "Cancel before qBittorrent submission only. Private torrents must finish downloading and seeding.",
         "required": [
           "action",
           "job_id"

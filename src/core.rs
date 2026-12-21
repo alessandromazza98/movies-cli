@@ -3,10 +3,10 @@ use crate::{
     db::{Db, NewJob},
     error::{Error, Result},
     qbit::Qb,
-    release,
+    shareisland,
     select::{self, Candidate},
     tmdb::{self, Kind, Title},
-    trackers::{self, Release},
+    trackers::Release,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,7 +70,7 @@ fn title_json(t: &Title) -> Value {
 fn candidate_json(c: &Candidate) -> Value {
     json!({
         "release_id": c.release_id, "name": c.name, "size_bytes": c.size_bytes, "seeders": c.seeders,
-        "resolution": c.resolution, "source": c.source, "hdr": c.hdr, "dolby_vision": c.dv,
+        "freeleech_percent": c.freeleech_percent, "resolution": c.resolution, "source": c.source, "hdr": c.hdr, "dolby_vision": c.dv,
         "seasons": c.covers, "partial": c.partial, "eligible": c.eligible, "automatic": c.auto, "reasons": c.reasons,
     })
 }
@@ -97,19 +97,14 @@ fn seasons_for(t: &Title, requested: Option<&[u16]>) -> Result<Vec<u16>> {
     }
 }
 fn ranked(c: &Config, db: &Db, t: &Title, language: &str, seasons: &[u16]) -> Result<(Vec<Candidate>, Vec<Release>, Value)> {
-    let mut queries = vec![release::norm(&t.title)];
-    let original = release::norm(&t.original_title);
-    if !queries.contains(&original) && !original.is_empty() {
-        queries.push(original);
-    }
-    let found = trackers::search(c, &queries)?;
+    let found = shareisland::search(c, t)?;
     db.cache(&found.releases)?;
     let rejected = db.rejected_releases()?;
     let mut cands: Vec<Candidate> =
         found.releases.iter().map(|r| select::evaluate(&c.policy, t, language, seasons, r)).collect();
     select::rank(&mut cands);
     // The best few releases held back only by a name without language
-    // evidence get their description read (bounded: each is one request).
+    // evidence get their description read from the API response.
     let to_check: Vec<usize> = cands
         .iter()
         .enumerate()
@@ -119,7 +114,7 @@ fn ranked(c: &Config, db: &Db, t: &Title, language: &str, seasons: &[u16]) -> Re
         .collect();
     for i in to_check {
         if let Some(r) = found.releases.iter().find(|r| r.id == cands[i].release_id) {
-            cands[i] = described(c, t, language, seasons, r, cands[i].clone());
+            cands[i] = described(c, t, language, seasons, r);
         }
     }
     for x in cands.iter_mut().filter(|x| rejected.contains(&x.release_id)) {
@@ -130,28 +125,13 @@ fn ranked(c: &Config, db: &Db, t: &Title, language: &str, seasons: &[u16]) -> Re
     select::rank(&mut cands);
     Ok((cands, found.releases, json!(found.report)))
 }
-/// Re-evaluate with the listing's description as language evidence. A
-/// failed read keeps the name-only verdict and says so in `reasons`; it
-/// never fails the search.
-fn described(c: &Config, t: &Title, language: &str, seasons: &[u16], r: &Release, cand: Candidate) -> Candidate {
-    match trackers::description(c, r) {
-        Ok(d) => {
-            let mut x = select::evaluate_with(&c.policy, t, language, seasons, r, Some(release::description_languages(&d)));
-            if select::needs_language_evidence(&x) {
-                x.reasons.push("description_has_no_audio_language".into());
-            }
-            x
-        }
-        Err(e) => {
-            eprintln!(
-                "{}",
-                json!({"event":"description_check_failed","level":"warning","release_id":r.id,"tracker":r.tracker,"error_code":e.code,"retryable":e.retryable})
-            );
-            let mut x = cand;
-            x.reasons.push("description_unavailable".into());
-            x
-        }
+fn described(c: &Config, t: &Title, language: &str, seasons: &[u16], r: &Release) -> Candidate {
+    let audio = crate::release::Languages { audio_it: r.audio_it, audio_en: r.audio_en, ..Default::default() };
+    let mut candidate = select::evaluate_with(&c.policy, t, language, seasons, r, Some(audio));
+    if select::needs_language_evidence(&candidate) {
+        candidate.reasons.push("description_has_no_audio_language".into());
     }
+    candidate
 }
 fn plan_for(t: &Title, release: &Release, seasons: &[u16]) -> Value {
     json!({
@@ -276,10 +256,13 @@ pub fn execute(c: &Config, action: Action, daily_limit: Option<u32>) -> Result<V
             let t = tmdb::details(c, &title_id)?;
             let l = lang(c, language.as_deref())?;
             let r = db.release(&release_id)?;
+            if !r.matches(&t) {
+                return Err(Error::conflict("Release does not match the Share Island category or TMDB ID"));
+            }
             let all = seasons_for(&t, None)?;
             let mut cand = select::evaluate(&c.policy, &t, &l, &all, &r);
             if !force && select::needs_language_evidence(&cand) && c.policy.description_checks > 0 {
-                cand = described(c, &t, &l, &all, &r, cand);
+                cand = described(c, &t, &l, &all, &r);
             }
             if !cand.eligible && !force {
                 return Err(Error::new(
@@ -326,14 +309,13 @@ pub fn execute(c: &Config, action: Action, daily_limit: Option<u32>) -> Result<V
         }
         Action::Retry { job_id } => {
             let j = db.job(&job_id)?;
+            if !j.release_id.starts_with("shareisland:") {
+                return Err(Error::conflict("Historical job. Run a fresh Share Island search"));
+            }
             let code = j.error.as_ref().and_then(|e| e["code"].as_str()).unwrap_or("");
             let mut plan = j.plan.clone();
             let next = match (j.state.as_str(), code) {
                 ("failed", _) => "queued",
-                ("stalled", "metadata_unavailable") => {
-                    plan["metadata_wait_since"] = json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-                    "adding"
-                }
                 ("stalled", _) => "downloading",
                 // Files are already in place: only wait for Jellyfin again.
                 ("needs_attention", "jellyfin_not_visible") => {
@@ -363,30 +345,8 @@ pub fn execute(c: &Config, action: Action, daily_limit: Option<u32>) -> Result<V
         }
         Action::Cancel { job_id } => {
             let j = db.job(&job_id)?;
-            let imported = j.plan["import_started"] == true || j.plan["imported"] == true;
-            if imported || matches!(j.state.as_str(), "importing" | "publishing" | "ready" | "cancelled") {
-                return Err(Error::conflict(
-                    "This job already placed files in the library (or is cancelled); delete them on the server manually",
-                ));
-            }
-            if !db.transition(&j.id, &j.state, "cancelled", None, None)? {
-                return Err(Error::conflict("Job changed concurrently; read its status first"));
-            }
-            let cleanup = match &j.torrent_hash {
-                None => json!("nothing_to_remove"),
-                Some(h) => match Qb::connect(c).and_then(|q| match q.info(h)? {
-                    Some(info) => q.owned(&info, &j.id).and_then(|_| q.delete_with_files(h)).map(|_| "torrent_and_files_removed"),
-                    None => Ok("torrent_already_absent"),
-                }) {
-                    Ok(s) => {
-                        // Frees the hash so the same release can be requested again.
-                        db.clear_hash(&j.id)?;
-                        json!(s)
-                    }
-                    Err(e) => json!({"failed": e, "action": "Remove the torrent manually in qBittorrent"}),
-                },
-            };
-            Ok(json!({"job": db.job(&j.id)?.public(), "cleanup": cleanup}))
+            db.cancel_before_add(&j.id)?;
+            Ok(json!({"job": db.job(&j.id)?.public(), "cleanup": "nothing_to_remove"}))
         }
     }
 }

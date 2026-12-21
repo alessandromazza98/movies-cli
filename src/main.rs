@@ -4,7 +4,7 @@ mod core;
 mod db;
 mod error;
 mod http;
-mod icb;
+mod shareisland;
 mod jellyfin;
 mod media;
 mod notify;
@@ -33,7 +33,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    /// Test TMDB, Il Corsaro Blu, qBittorrent, Jellyfin, SMTP, ffprobe and storage. Sends no email.
+    /// Test TMDB, Share Island, qBittorrent, Jellyfin, SMTP, ffprobe and storage. Sends no email.
     Check {
         #[arg(long)]
         create_category: bool,
@@ -170,7 +170,9 @@ fn check(c: &config::Config, create_category: bool) -> Result<Value> {
         record("qbittorrent_category_created", r.map(|_| json!("ok")));
     }
     record("tmdb", tmdb::search(c, "Il gladiatore", Some(tmdb::Kind::Movie), Some(2000)).map(|t| json!({"results": t.len()})));
-    record("il_corsaro_blu", icb::search(c, "gladiatore").map(|p| json!({"results": p.releases.len(), "truncated": p.truncated})));
+    record("shareisland", tmdb::details(c, "tmdb:movie:98")
+        .and_then(|t| shareisland::search(c, &t))
+        .map(|p| json!({"results": p.releases.len(), "searches": p.report})));
     record(
         "ffprobe",
         std::process::Command::new("ffprobe")
